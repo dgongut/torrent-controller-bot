@@ -41,6 +41,7 @@ Control your torrent client from a single place.
 - ✅ Automatic rename when adding a torrent, optionally including the subfolders and files it contains and the torrents added outside the bot (can be toggled from the settings)
 - ✅ Replace a previous copy: when the name a download should take already belongs to another torrent, on completion it offers to delete the old one (with its data) and keep the new one, or does it without asking if you turn that on
 - ✅ Series folder: a new episode is offered (or sent straight, if you turn it on) to the folder where the previous ones already are, and a new series can get a folder of its own
+- ✅ Folder templates: the name of the folder of each new series (with a subfolder per season too) and of each movie (for example, all the movies of a year together)
 - ✅ Automatic mover: when the download folder runs out of space, it moves the oldest torrents to another folder with the same layout (for example from an SSD to the disks)
 - ✅ Warning if the torrent you add may not fit on the disk
 - ✅ Bot settings persist across restarts (`/config` volume)
@@ -171,6 +172,22 @@ Two names are the same series when their titles match ignoring case, accents and
 
 <!-- dockerhub:skip -->
 If you keep seasons in subfolders (`Mad Men/Season 01`), an episode of the next season is offered `Mad Men/Season 02` with the same format, even if that folder does not exist yet. The default download folder and the automatic download one are never offered unless they are named after the series. An auto managed qBittorrent torrent is left alone: its category decides the folder.
+<!-- /dockerhub:skip -->
+
+## Folder templates
+
+With automatic download, each new series and each movie can go to a folder named the way you choose, written like the rename templates. They are set up in `/settings` → 📥 When adding:
+
+- **New series**: under "Folder for new series", ✏️ Folder template for series. It is `{title}[ ({year})]` by default, the usual name. With `{title}/Season {season}`, the first episode of the third season of *The Bear* goes to `/ssd/SERIES/The Bear/Season 3`, and the next season to `Season 4`, next to it.
+- **Movies**: with 🎬 Folder for movies (unset by default), each movie goes to a folder inside that one named by ✏️ Folder template for movies: `{title} ({year})` by default, and with `{year}`, all the movies of a year together (`/media/MOVIES/1999`).
+
+<!-- dockerhub:skip -->
+- The `/` separates a folder from the one inside it. The fields are `{title}`, `{year}` and, for series, `{season}` (`{season.2}` pads with zeros: `01`). Brackets work as in the rename templates.
+- The folder of a series has to carry its title, and inside it at most a season folder. Otherwise the bot would not tell it is that series when the next episode arrives, so it refuses that template.
+- When a torrent lacks a field, it stays in the last folder that can be made: a pack of several seasons goes to the folder of the series, and a series without a year with `{title} ({year})` gets the usual folder.
+- Only what the bot tells for a movie with no doubt goes to the folder for movies: with a year and a video. The files of a magnet are not known, so its name has to tell the resolution, the source or the codec. An album or a book with a year stay where they were going.
+- The message carries the ↩️ Undo button, which sends it back to the automatic folder. If the manager cannot create the folder, it is downloaded where it was going to go and the message says why.
+- When picking the folder by hand, the one its template makes comes first, marked with ✨, unless the series already has a folder.
 <!-- /dockerhub:skip -->
 
 ## Automatic mover

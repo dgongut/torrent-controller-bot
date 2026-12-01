@@ -457,7 +457,8 @@ def fresh(**settings):
 	NOTIFIED.clear()
 	defaults = {"auto_download": False, "auto_download_dir": "", "auto_category": "", "auto_rename": False,
 				"auto_move_series": False, "auto_move_series_external": False, "new_series_dir": "", "notify_external_added": False,
-				"favorite_dirs": [], "low_space_warning": True, "notify_completed": False}
+				"favorite_dirs": [], "low_space_warning": True, "notify_completed": False,
+				"new_series_template": "", "movie_dir": "", "movie_dir_template": ""}
 	defaults.update(settings)
 	for name, value in defaults.items():
 		bot_settings.set(name, value)
@@ -1801,12 +1802,230 @@ sampled = with_files(SAMPLED, "/tv", f"{SAMPLED}/sample.show.name.s01e01.720p.hd
 check("a sample clip listed first leaves the name to its episode", bot.build_full_plan(sampled),
 	([(f"{SAMPLED}/show.name.s01e01.720p.hdtv.x264-grp.mkv", "1x01 - Show Name - 720p.mkv")], [], 0))
 
+# ---------------------------------------------------------------------------
+# 4. FOLDER TEMPLATES
+# ---------------------------------------------------------------------------
+# A new series or a movie goes to the folder its template makes, where a "/"
+# makes one folder inside another. The folders of a series have to be found
+# again by their name, or every episode would be a new series: that is what
+# most of this section is about
+
+def typed(text, action_call):
+	"""Presses the button that asks for something and types text as the answer"""
+	bot.pending_inputs.clear()
+	press(action_call)
+	pending = bot.pop_pending_input(1, 1)
+	SCREENS.clear()
+	answer = type("M", (), {"chat": type("C", (), {"id": 1})(), "message_thread_id": None, "text": text, "message_id": 9,
+						"from_user": type("U", (), {"id": 1})()})()
+	bot.handle_pending_input(answer, pending)
+	return pending
+
+
+def problem_code(template, kind):
+	try:
+		bot.validate_dir_template(template, kind)
+	except bot.TemplateError as e:
+		return e.code
+	return None
+
+
+# --- What a template can be ---------------------------------------------------
+check("a season folder inside the folder of the series", problem_code("{titulo}/Temporada {temporada}", "series"), None)
+check("the fields in English too", problem_code("{title}/Season {season.2}", "series"), None)
+check("the movies of a year together", problem_code("{año}", "movie"), None)
+check("or a folder per movie inside the one of its year", problem_code("{año}/{titulo} ({año})", "movie"), None)
+check("a field that would give each release its own folder is refused", problem_code("{titulo}/{resolucion}", "series"), "dir_field")
+check("a movie has no season", problem_code("{titulo}/{temporada}", "movie"), "dir_field")
+check("a folder without a field is refused: that one is picked as the folder itself", problem_code("Peliculas/{año}", "movie"), "empty")
+check("a / at the start", problem_code("/{año}", "movie"), "empty_folder")
+check("at the end", problem_code("{año}/", "movie"), "empty_folder")
+check("two together", problem_code("{año}//{titulo}", "movie"), "empty_folder")
+check("a backslash", problem_code("{año}\\{titulo}", "movie"), "invalid_char")
+check("a .. that leaves the folder", problem_code("{año}/../{titulo}", "movie"), "invalid_char")
+check("an unknown field", problem_code("{titulo}/{nada}", "series"), "unknown_field")
+check("nothing at all", problem_code("  ", "series"), "empty")
+
+fresh()
+for template in ("{titulo}", "{titulo} ({año})", "{titulo}[ ({año})]", "{titulo}/Temporada {temporada}",
+				"{titulo}/Season {temporada.2}", "{titulo}/T{temporada}", "{titulo} - Temporada {temporada}"):
+	check(f"{template} names folders the series is found in again", bot.dir_template_problem(template, "series"), None)
+for template in ("{año}/{titulo}", "{titulo}/{año}", "{temporada}/{titulo}", "{titulo}/Temporada {temporada}/{titulo}"):
+	check(f"{template} would lose the series: refused", bot.dir_template_problem(template, "series") is not None, True)
+
+# --- A new series -------------------------------------------------------------
+fresh(new_series_dir="/ssd/SERIES")
+check("without a template, as always", bot.new_series_folder("Doctor.Who.2005.S01E01.1080p"), "/ssd/SERIES/Doctor Who (2005)")
+check("without a year, as always", bot.new_series_folder("The.Bear.S03E01"), "/ssd/SERIES/The Bear")
+bot_settings.set("new_series_template", "{titulo}/Temporada {temporada}")
+check("with a season folder", bot.new_series_folder("The.Bear.S03E01.1080p"), "/ssd/SERIES/The Bear/Temporada 3")
+check("a season pack too", bot.new_series_folder("The Penguin - Temporada 1 [HDTV 1080p]"), "/ssd/SERIES/The Penguin/Temporada 1")
+check("a pack of several seasons stays in the folder of the series", bot.new_series_folder("The.Bear.S01-S03.1080p"), "/ssd/SERIES/The Bear")
+check("characters a folder cannot carry are dropped", bot.new_series_folder("CSI: NY S01E01"), "/ssd/SERIES/CSI NY/Temporada 1")
+bot_settings.set("new_series_template", "{titulo}/Season {temporada.2}")
+check("padded", bot.new_series_folder("The.Bear.S03E01"), "/ssd/SERIES/The Bear/Season 03")
+bot_settings.set("new_series_template", "{titulo} ({año})/Season {temporada}")
+check("a year it does not have leaves the folder it always got", bot.new_series_folder("The.Bear.S03E01"), "/ssd/SERIES/The Bear")
+check("one it has is used", bot.new_series_folder("Doctor.Who.2005.S01E01"), "/ssd/SERIES/Doctor Who (2005)/Season 1")
+bot_settings.set("new_series_dir", "D:\\Series\\")
+bot_settings.set("new_series_template", "{titulo}/Temporada {temporada}")
+check("a Windows folder keeps its separator inside too", bot.new_series_folder("The.Bear.S03E01"), "D:\\Series\\The Bear\\Temporada 3")
+check("not a series: no folder", bot.new_series_folder("Some.Movie.2024.1080p"), None)
+
+fresh(auto_download=True, auto_move_series=True, auto_download_dir="/ssd/PELICULAS", new_series_dir="/ssd/SERIES",
+	new_series_template="{titulo}/Temporada {temporada}")
+check("a new series goes to its season folder", add_auto("The.Bear.S03E01.1080p.WEB"),
+	[("add_torrent", "/ssd/SERIES/The Bear/Temporada 3", None)])
+check("told as a new series", last()[1].endswith(bot.get_text("SERIES_PLACED_NEW", "The Bear")), True)
+check("the next episode finds it as the folder of its series", add_auto("The.Bear.S03E02.1080p.WEB"),
+	[("add_torrent", "/ssd/SERIES/The Bear/Temporada 3", None)])
+check("told as usual, not as new", last()[1].endswith(bot.get_text("SERIES_PLACED", "The Bear")), True)
+check("the next season goes next to it", add_auto("The.Bear.S04E01.1080p.WEB"),
+	[("add_torrent", "/ssd/SERIES/The Bear/Temporada 4", None)])
+check("as the same series", last()[1].endswith(bot.get_text("SERIES_PLACED", "The Bear")), True)
+chicago()
+check("a series that has a folder without season folders keeps going to it", add_auto("Chicago.Fire.S14E04.1080p"),
+	[("add_torrent", "/media/SERIES/Chicago Fire", None)])
+
+# --- Movies -------------------------------------------------------------------
+MATRIX = "The.Matrix.1999.1080p.BluRay.x264-GROUP"
+fresh(auto_download=True, auto_download_dir="/ssd/DESCARGAS")
+check("without a folder for movies, a movie stays in the automatic folder", add_auto(MATRIX), [("add_torrent", "/ssd/DESCARGAS", None)])
+check("and nothing is told about it", (bot.get_text("MOVIE_PLACED", "The Matrix") in last()[1], last()[2]), (False, None))
+
+fresh(auto_download=True, auto_download_dir="/ssd/DESCARGAS", movie_dir="/media/PELIS/")
+check("with one, a movie goes to Title (Year) in there", add_auto(MATRIX), [("add_torrent", "/media/PELIS/The Matrix (1999)", None)])
+kind, text, markup = last()
+check("the add message tells that folder", "📂 <code>/media/PELIS/The Matrix (1999)</code>" in text, True)
+check("and why", text.endswith(bot.get_text("MOVIE_PLACED", "The Matrix")), True)
+matrix_id = [t for t in CLIENT.torrents.values() if t.name == MATRIX][0].id
+check("with undo back to the automatic folder, and OK", buttons(markup), [
+	(bot.get_text("BUTTON_SERIES_UNDO"), bot.build_call("serUndo", matrix_id, bot.get_dir_id("/ssd/DESCARGAS"))),
+	(bot.get_text("BUTTON_SERIES_KEEP"), bot.build_call("serKeep"))])
+press(buttons(markup)[0][1], message_html=roundtrip(text))
+check("Undo sends it where it was going", [c for c in CLIENT.calls if c[0] == "move"], [("move", [matrix_id], "/ssd/DESCARGAS")])
+check("and drops the movie line", bot.get_text("MOVIE_PLACED", "The Matrix") in last()[1], False)
+
+bot_settings.set("movie_dir_template", "{año}")
+check("the movies of a year together", add_auto(MATRIX), [("add_torrent", "/media/PELIS/1999", None)])
+bot_settings.set("movie_dir_template", "{año}/{titulo} ({año})")
+check("or each one in a folder inside the one of its year", add_auto(MATRIX), [("add_torrent", "/media/PELIS/1999/The Matrix (1999)", None)])
+check("a title a folder cannot carry", bot.movie_folder("Mission: Impossible 1996 1080p BluRay"),
+	"/media/PELIS/1996/Mission Impossible (1996)")
+for not_movie in ("Some.Movie.1080p.BluRay", "Pink Floyd - The Wall (1979) [FLAC]", "Sapiens (2014) [EPUB]", "Cyberpunk.2077-GOG",
+				"Movies.1999-2005.1080p.BluRay", "Severance.S02E01.1080p", "The.Bear.S01-S03.1080p", "magnet"):
+	check(f"{not_movie} gets no movie folder", bot.movie_folder(not_movie), None)
+check("a series goes nowhere new without its own setting", add_auto("Severance.S02E01.1080p"), [("add_torrent", "/ssd/DESCARGAS", None)])
+movie = torrent_file("Kill.Bill.Vol.1.2003", ["Kill.Bill.Vol.1.2003/Kill.Bill.Vol.1.2003.mkv", "Kill.Bill.Vol.1.2003/sample.mkv"])
+check("a .torrent with a video and a year is a movie, whatever its name lacks",
+	bot.movie_folder("Kill.Bill.Vol.1.2003", bot.torrent_data_files(movie)), "/media/PELIS/2003/Kill Bill Vol 1 (2003)")
+concert = torrent_file("Concert.2020.1080p", ["Concert.2020.1080p/01.flac", "Concert.2020.1080p/sample.mkv"])
+check("one with no video but a sample is not", bot.movie_folder("Concert.2020.1080p", bot.torrent_data_files(concert)), None)
+CLIENT.added = "Kill.Bill.Vol.1.2003"
+CLIENT.calls.clear()
+bot.start_add_flow(1, "kill.torrent", data=movie)
+check("added from the .torrent", [c for c in CLIENT.calls if c[0] == "add_torrent"],
+	[("add_torrent", "/media/PELIS/2003/Kill Bill Vol 1 (2003)", None)])
+
+fresh(auto_download=True, auto_download_dir="/media/PELIS/1999", movie_dir="/media/PELIS", movie_dir_template="{año}")
+check("a movie already going to its folder is told nothing", (add_auto(MATRIX), last()[2]), ([("add_torrent", "/media/PELIS/1999", None)], None))
+
+# A manager that refuses the new folder does not lose the add either
+fresh(auto_download=True, auto_download_dir="DESCARGAS/PELICULAS", movie_dir="DESCARGAS/CINE")
+def _refuses_movie_folder(magnet=None, torrent_data=None, download_dir=None, category=None):
+	if download_dir == "DESCARGAS/CINE/The Matrix (1999)":
+		CLIENT.calls.append(("add_torrent", download_dir, category))
+		raise TorrentClientError("Error adding torrent: Destination does not exist")
+	return _real_add(magnet=magnet, torrent_data=torrent_data, download_dir=download_dir, category=category)
+CLIENT.add_torrent = _refuses_movie_folder
+check("a refused movie folder falls back to the automatic folder", add_auto(MATRIX),
+	[("add_torrent", "DESCARGAS/CINE/The Matrix (1999)", None), ("add_torrent", "DESCARGAS/PELICULAS", None)])
+kind, text, markup = last()
+check("the message tells why it is there", bot.get_text("MOVIE_DIR_FAILED", "DESCARGAS/CINE/The Matrix (1999)",
+	"Error adding torrent: Destination does not exist") in text, True)
+check("and not that it went to its folder", (bot.get_text("MOVIE_PLACED", "The Matrix") in text, markup), (False, None))
+CLIENT.add_torrent = _real_add
+
+# --- Offered first when the folder is asked -----------------------------------
+fresh(movie_dir="/media/PELIS", movie_dir_template="{año}")
+chicago()
+pending_id = bot.new_pending_torrent(MATRIX, magnet="magnet:?xt=urn:btih:abc")
+bot.ask_download_dir(1, pending_id, MATRIX)
+kind, text, markup = last()
+check("the folder of a movie is the first button", button_texts(markup)[0], "✨ /media/PELIS/1999")
+check("the message tells why", bot.get_text("TEMPLATE_DIR_HINT") in text, True)
+fresh(new_series_dir="/ssd/SERIES", new_series_template="{titulo}/Temporada {temporada}")
+chicago()
+pending_id = bot.new_pending_torrent("The.Bear.S03E01.1080p", magnet="magnet:?xt=urn:btih:abc")
+bot.ask_download_dir(1, pending_id, "The.Bear.S03E01.1080p")
+check("so is the one of a new series", button_texts(last()[2])[0], f"✨ {bot.truncate_dir('/ssd/SERIES/The Bear/Temporada 3')}")
+pending_id = bot.new_pending_torrent("Chicago.Fire.S14E04.1080p", magnet="magnet:?xt=urn:btih:abc")
+bot.ask_download_dir(1, pending_id, "Chicago.Fire.S14E04.1080p")
+kind, text, markup = last()
+check("the folder of a series it already has goes before any template", series_buttons(markup), ["✨ /media/SERIES/Chicago Fire"])
+check("told as always", bot.get_text("SERIES_DIR_HINT", "Chicago Fire") in text, True)
+fresh()
+pending_id = bot.new_pending_torrent(MATRIX, magnet="magnet:?xt=urn:btih:abc")
+bot.ask_download_dir(1, pending_id, MATRIX)
+check("without templates, nothing is offered", ("✨" in last()[1], series_buttons(last()[2])), (False, []))
+
+# --- The settings ---------------------------------------------------------------
+fresh(auto_download=True)
+text, markup = bot.build_settings_add()
+check("the folder for movies is always there with the automatic download", (bot.get_text("BUTTON_SETTING_MOVIE_DIR") in " ".join(button_texts(markup)),
+	bot.get_text("SETTINGS_MOVIE_DIR", bot.get_text("MOVIE_DIR_NONE")) in text), (True, True))
+check("its template only once there is one", bot.build_call("dirTplEdit", "movie") in [d for _, d in buttons(markup)], False)
+press(bot.build_call("movDirMenu", 0))
+check("the folder is picked like any other, or none", button_texts(last()[2])[0], bot.get_text("BUTTON_MOVIE_DIR_NONE"))
+press(bot.build_call("movDirSet", bot.get_dir_id("/media/PELIS/")))
+check("picked", bot_settings.get("movie_dir"), "/media/PELIS")
+text, markup = bot.build_settings_add()
+check("then its template is shown with its example", bot.get_text("SETTINGS_DIR_TEMPLATE", "{title} ({year})",
+	"/media/PELIS/Minions and Monsters (2026)") in text, True)
+check("with the button to change it, and none to reset the built-in one", [d for _, d in buttons(markup) if d.startswith("dirTpl")],
+	[bot.build_call("dirTplEdit", "movie")])
+typed("{año}", bot.build_call("dirTplEdit", "movie"))
+check("a typed template is saved", bot_settings.get("movie_dir_template"), "{año}")
+check("told with its example, on the settings", last()[1].startswith(bot.get_text("DIR_TPL_SAVED", "{año}", "/media/PELIS/2026")), True)
+check("which now can go back to the built-in one", bot.build_call("dirTplReset", "movie") in [d for _, d in buttons(last()[2])], True)
+typed("{año}/{resolucion}", bot.build_call("dirTplEdit", "movie"))
+check("a wrong one is refused with its reason", last()[1].startswith(bot.get_text("DIR_TPL_ERROR_FIELDS_MOVIE")), True)
+check("and not saved", bot_settings.get("movie_dir_template"), "{año}")
+typed("{año}\\{titulo}", bot.build_call("dirTplEdit", "movie"))
+check("a backslash is told as such", last()[1].startswith(bot.get_text("DIR_TPL_ERROR_INVALID_CHAR", "\\")), True)
+press(bot.build_call("dirTplReset", "movie"))
+check("reset", bot_settings.get("movie_dir_template"), "")
+press(bot.build_call("movDirNone"))
+check("and the folder for movies can be dropped", bot_settings.get("movie_dir"), "")
+typed("/media/CINE/", bot.build_call("movDirNew"))
+check("or typed", bot_settings.get("movie_dir"), "/media/CINE")
+
+fresh(auto_download=True, auto_move_series=True)
+text, markup = bot.build_settings_add()
+check("the series template only once there is a folder for new series", bot.build_call("dirTplEdit", "series") in [d for _, d in buttons(markup)], False)
+bot_settings.set("new_series_dir", "/ssd/SERIES")
+text, markup = bot.build_settings_add()
+check("then it is there", bot.build_call("dirTplEdit", "series") in [d for _, d in buttons(markup)], True)
+check("with its example", bot.get_text("SETTINGS_DIR_TEMPLATE", "{title}[ ({year})]", "/ssd/SERIES/Breaking Bad (2008)") in text, True)
+typed("{titulo}/Temporada {temporada}", bot.build_call("dirTplEdit", "series"))
+check("a season folder is saved", bot_settings.get("new_series_template"), "{titulo}/Temporada {temporada}")
+check("told with its example", last()[1].startswith(bot.get_text("DIR_TPL_SAVED", "{titulo}/Temporada {temporada}",
+	"/ssd/SERIES/Breaking Bad/Temporada 1")), True)
+typed("{año}/{titulo}", bot.build_call("dirTplEdit", "series"))
+check("one the series would not be found in is refused", last()[1].startswith(bot.get_text("DIR_TPL_ERROR_SERIES", "2008/Breaking Bad")), True)
+check("and not saved", bot_settings.get("new_series_template"), "{titulo}/Temporada {temporada}")
+
 # --- Locales -----------------------------------------------------------------
 import json
 locales = {lang: json.load(open(os.path.join(REPO, "locale", f"{lang}.json"), encoding="utf-8")) for lang in ("es", "en")}
 for name in ("SERIES_DIR_HINT", "SERIES_SUGGEST_ONE", "SERIES_SUGGEST_MANY", "SERIES_PLACED", "SERIES_MOVING", "SERIES_MOVED",
 			"SERIES_EXPIRED", "BUTTON_SERIES_MOVE", "BUTTON_SERIES_UNDO", "BUTTON_SERIES_KEEP", "SETTINGS_AUTO_MOVE_SERIES",
-			"SETTINGS_AUTO_MOVE_SERIES_ON", "BUTTON_SETTING_AUTO_MOVE_SERIES", "BUTTON_SETTING_AUTO_MOVE_SERIES_EXTERNAL"):
+			"SETTINGS_AUTO_MOVE_SERIES_ON", "BUTTON_SETTING_AUTO_MOVE_SERIES", "BUTTON_SETTING_AUTO_MOVE_SERIES_EXTERNAL",
+			"MOVIE_PLACED", "MOVIE_DIR_FAILED", "TEMPLATE_DIR_HINT", "SETTINGS_MOVIE_DIR", "SETTINGS_DIR_TEMPLATE",
+			"BUTTON_SETTING_MOVIE_DIR", "BUTTON_DIR_TPL_EDIT_SERIES", "BUTTON_DIR_TPL_EDIT_MOVIE", "BUTTON_DIR_TPL_RESET_SERIES", "BUTTON_DIR_TPL_RESET_MOVIE",
+			"MOVIE_DIR_ASK", "MOVIE_DIR_CURRENT", "MOVIE_DIR_NONE", "MOVIE_DIR_SET", "BUTTON_MOVIE_DIR_NONE", "DIR_TPL_ASK_SERIES",
+			"DIR_TPL_ASK_MOVIE", "DIR_TPL_FIELDS_HELP_SERIES", "DIR_TPL_FIELDS_HELP_MOVIE", "DIR_TPL_SAVED", "DIR_TPL_ERROR_INVALID_CHAR",
+			"DIR_TPL_ERROR_EMPTY_FOLDER", "DIR_TPL_ERROR_FIELDS_SERIES", "DIR_TPL_ERROR_FIELDS_MOVIE", "DIR_TPL_ERROR_SERIES"):
 	for lang, texts in locales.items():
 		check(f"{name} is in {lang}", name in texts, True)
 for lang, texts in locales.items():

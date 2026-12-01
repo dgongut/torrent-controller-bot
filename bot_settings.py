@@ -32,6 +32,14 @@ DEFAULTS = {
 	# Only used when auto_move_series is enabled: a series with no folder yet
 	# goes to a new one named after it in here. "" = it stays where it was going
 	"new_series_dir": "",
+	# How the folder of a new series is named inside new_series_dir, where a
+	# "/" makes one folder inside another ({title}/Season {season}).
+	# "" = the built-in one, "Title (Year)"
+	"new_series_template": "",
+	# Only used when auto_download is enabled: a movie goes to a folder made
+	# from movie_dir_template in here. "" = it stays where it was going
+	"movie_dir": "",
+	"movie_dir_template": "",  # "" = the built-in one, "Title (Year)"
 	"low_space_warning": True,
 	# The automatic mover, see auto_mover.py: when the source folder runs low
 	# on space, the torrents finished longest ago go to the same place under

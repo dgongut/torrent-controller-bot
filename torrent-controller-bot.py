@@ -23,7 +23,7 @@ from telebot.types import InlineKeyboardButton
 from telebot.types import InlineKeyboardMarkup
 from logger import debug, error, mask_library_log, mask_tracebacks, warning
 from message_queue import MessageQueue, describe_error
-from name_parser import DEFAULT_MOVIE_TEMPLATE, DEFAULT_SERIES_TEMPLATE, DEFAULT_SEASON_PACK_TEMPLATE, SUBTITLE_EXTENSIONS, TemplateError, VALID_EXTENSIONS, companion_subtitle_name, is_sample_file, series_auto_dir, series_dir_candidates, series_identity, suggest_file_name, suggest_folder_name, suggest_name, validate_template
+from name_parser import DEFAULT_MOVIE_TEMPLATE, DEFAULT_SERIES_TEMPLATE, DEFAULT_SEASON_PACK_TEMPLATE, SUBTITLE_EXTENSIONS, TemplateError, VALID_EXTENSIONS, companion_subtitle_name, is_sample_file, parse_metadata, render_template, series_auto_dir, series_dir_candidates, series_identity, suggest_file_name, suggest_folder_name, suggest_name, validate_template
 from torrent_clients import DuplicateTorrentError, RestartRequiredError, expected_torrent_ids, FILE_HIGH, FILE_LOW, FILE_NORMAL, FILE_SKIP, PermanentTorrentError, RATIO_MODE_GLOBAL, RATIO_MODE_NONE, RATIO_MODE_TORRENT, TorrentClientError, TorrentStatus, client_class, content_root, create_client, LazyClient
 import auto_mover
 from add_queue import AddQueue, MAX_AGE as ADD_QUEUE_MAX_AGE
@@ -2674,7 +2674,7 @@ SERIES_SUGGESTIONS_MAX = 2  # Folders offered at most: more would only be noise
 
 # Texts that open the block about the series folder at the end of an add
 # message: the buttons under it rebuild the message without that block
-SERIES_BLOCK_KEYS = ("SERIES_SUGGEST_ONE", "SERIES_SUGGEST_MANY", "SERIES_PLACED", "SERIES_PLACED_NEW", "SERIES_MOVING")
+SERIES_BLOCK_KEYS = ("SERIES_SUGGEST_ONE", "SERIES_SUGGEST_MANY", "SERIES_PLACED", "SERIES_PLACED_NEW", "SERIES_MOVING", "MOVIE_PLACED")
 
 
 # What makes a video an episode when the torrent name does not say it: an
@@ -2903,25 +2903,182 @@ _SEPARATORS = "/\\"  # Of a path, a Windows Deluge using backslashes
 
 def new_series_folder(name):
 	"""The folder a series nobody has yet would get: one named after it
-	("Title (Year)", the way the series folders are recognised) inside the
+	(by its template, "Title (Year)" unless told otherwise) inside the
 	folder for new series. None without that folder or a usable title"""
 	identity = series_identity(name)
 	if not (bot_settings.get("new_series_dir") or "").strip() or identity is None:
 		return None
-	title = " ".join(_FOLDER_UNSAFE.sub(" ", identity["title"] or "").split()).strip(". ")
-	if not title:
+	levels = new_series_levels(identity)
+	if not levels:
 		return None
-	if identity["year"]:
-		title = f"{title} ({identity['year']})"
-	return new_series_folder_in(bot_settings.get("new_series_dir"), title)
+	return new_series_folder_in(bot_settings.get("new_series_dir"), levels)
 
 
 def new_series_folder_in(base, title):
-	"""base/title, whatever separator base ends with ("/" stays the root)"""
+	"""base/title, whatever separator base ends with ("/" stays the root).
+	title can be a list of folders, each one inside the one before"""
 	base = _dir_key(base).rstrip(_SEPARATORS)
 	# A Windows folder (D:\\Series) gets its own separator
 	separator = "\\" if "\\" in base and "/" not in base else "/"
-	return base + separator + title
+	return base + separator + (title if isinstance(title, str) else separator.join(title))
+
+
+# ---------------------------------------------------------------------------
+# FOLDER TEMPLATES
+# ---------------------------------------------------------------------------
+# Where a new series or a movie goes is named by a template, like the names
+# the bot suggests, where a "/" makes one folder inside another: a series in
+# {title}/Season {season}, the movies of a year together in {year}
+
+DEFAULT_NEW_SERIES_TEMPLATE = "{title}[ ({year})]"  # What a new series always got
+DEFAULT_MOVIE_DIR_TEMPLATE = "{title} ({year})"
+DIR_TEMPLATE_SETTINGS = {"series": "new_series_template", "movie": "movie_dir_template"}
+DIR_TEMPLATE_DEFAULTS = {"series": DEFAULT_NEW_SERIES_TEMPLATE, "movie": DEFAULT_MOVIE_DIR_TEMPLATE}
+# The fields a folder can be named by. Anything else (the resolution, the
+# episode) would give each release of the same series or movie a folder of its own
+DIR_TEMPLATE_FIELDS = {"series": ("title", "year", "season"), "movie": ("title", "year")}
+# Every folder of a new series is found again through its name: the folder of
+# the series, and at most a season folder inside it (see name_parser)
+SERIES_TEMPLATE_MAX_LEVELS = 2
+_MOVIE_YEAR = re.compile(r"(19|20)\d\d")
+
+
+def dir_template(kind):
+	"""The folder template of kind ("series" or "movie") in use"""
+	return bot_settings.get(DIR_TEMPLATE_SETTINGS[kind]) or DIR_TEMPLATE_DEFAULTS[kind]
+
+
+def clean_folder_name(text):
+	"""text without what no folder name can carry on some of the systems
+	behind a manager, nor the dots and spaces at its ends Windows drops"""
+	return " ".join(_FOLDER_UNSAFE.sub(" ", text or "").split()).strip(". ")
+
+
+def validate_dir_template(template, kind):
+	"""Raises TemplateError when template cannot name the folders of kind.
+	Each folder between two "/" is a template of its own (validate_template),
+	with at least one field: a folder named the same for everything is one
+	the user can pick as the folder itself. Besides the codes of
+	validate_template: empty_folder (a "/" at an end, or two together) and
+	dir_field (a field no folder can be named by)"""
+	folders = template.strip().split("/")
+	if not template.strip():
+		raise TemplateError("empty")
+	if any(not folder.strip() for folder in folders):
+		raise TemplateError("empty_folder")
+	for folder in folders:
+		if any(field not in DIR_TEMPLATE_FIELDS[kind] for field in validate_template(folder)):
+			raise TemplateError("dir_field")
+
+
+def render_dir_levels(template, fields):
+	"""The folders template makes for fields, the outer one first, up to the
+	first one a field is missing for: a pack of several seasons has no
+	season, and so stays in the folder of the series, next to the season
+	folders. Empty when not even the first one can be made"""
+	levels = []
+	for folder in template.strip().split("/"):
+		try:
+			name = clean_folder_name(render_template(folder, fields))
+		except Exception:
+			name = ""
+		if not name:
+			break
+		levels.append(name)
+	return levels
+
+
+def new_series_levels(identity, template=None):
+	"""The folders a new series gets inside the folder for new series, see
+	render_dir_levels. A template that cannot name even the first one (it
+	wants the year of a series without one) leaves the one it always got"""
+	fields = {"title": clean_folder_name(identity["title"]), "year": identity["year"] or "",
+			"season": "" if identity["season"] is None else str(identity["season"])}
+	return (render_dir_levels(template or dir_template("series"), fields)
+			or render_dir_levels(DEFAULT_NEW_SERIES_TEMPLATE, fields))
+
+
+def movie_fields(name, files=None):
+	"""The title and year of the movie name is, or None when it does not look
+	like one. A movie only goes to its folder with no doubt about it: a year
+	(a name without one may be anything), a video among its files, and, for a
+	magnet whose files are not known, a name that tells a video release
+	(1080p, BluRay, x264...): an album or a book carry a year too"""
+	if not name or series_identity(name) is not None:
+		return None
+	try:
+		fields = parse_metadata(name)
+	except Exception:
+		return None
+	title = clean_folder_name(fields["title"])
+	if fields["is_series"] or fields["ambiguous"] or not title or not _MOVIE_YEAR.fullmatch(fields["year"]):
+		return None
+	if files is None:
+		if not (fields["resolution"] or fields["source"] or fields["video_codec"]):
+			return None
+	elif not any(is_video_file(path) and not is_sample_file(path) for path in files):
+		return None
+	return {"title": title, "year": fields["year"]}
+
+
+def movie_folder(name, files=None, template=None):
+	"""The folder a movie goes to without asking: the one its template makes
+	inside the folder for movies. None without that folder, or when name is
+	no movie (see movie_fields)"""
+	base = (bot_settings.get("movie_dir") or "").strip()
+	fields = movie_fields(name, files) if base else None
+	if fields is None:
+		return None
+	levels = render_dir_levels(template or dir_template("movie"), fields)
+	return new_series_folder_in(base, levels) if levels else None
+
+
+def template_dirs(name, files=None):
+	"""The folder the templates make for a torrent that has no folder of its
+	own yet (a new series, a movie), offered first when the folder is asked"""
+	folder = new_series_folder(name) or movie_folder(name, files)
+	return [folder] if folder else []
+
+
+def dir_template_example(kind, template=None):
+	"""Where the example release of kind would go with template (the one in
+	use when None), as the user is shown it"""
+	if kind == "series":
+		levels = new_series_levels(series_identity(TEMPLATE_EXAMPLE_SERIES), template)
+		base = bot_settings.get("new_series_dir") or "/series"
+	else:
+		levels = render_dir_levels(template or dir_template("movie"), movie_fields(TEMPLATE_EXAMPLE_MOVIE, [TEMPLATE_EXAMPLE_MOVIE]))
+		base = bot_settings.get("movie_dir") or "/movies"
+	return new_series_folder_in(base, levels) if levels else "-"
+
+
+def dir_template_problem(template, kind):
+	"""Why template cannot be the folder template of kind, as the text that
+	tells it, or None. A series has to be found again in the folders its
+	template makes, or each episode would be a new series: the first one
+	named after it, and at most a season folder inside"""
+	try:
+		validate_dir_template(template, kind)
+	except TemplateError as e:
+		if e.code == "invalid_char":
+			return get_text("DIR_TPL_ERROR_INVALID_CHAR", html.escape(e.detail))
+		if e.code == "empty_folder":
+			return get_text("DIR_TPL_ERROR_EMPTY_FOLDER")
+		if e.code in ("dir_field", "empty"):
+			return get_text(f"DIR_TPL_ERROR_FIELDS_{kind.upper()}")
+		return template_error_text(e)
+	if kind == "series":
+		identity = series_identity(TEMPLATE_EXAMPLE_SERIES)
+		fields = {"title": identity["title"], "year": identity["year"], "season": str(identity["season"])}
+		levels = render_dir_levels(template, fields)
+		folder = "/series"
+		found = 0 < len(levels) <= SERIES_TEMPLATE_MAX_LEVELS
+		for level in levels:
+			folder = f"{folder}/{level}"
+			found = found and _named_after(TEMPLATE_EXAMPLE_SERIES, folder)
+		if not found:
+			return get_text("DIR_TPL_ERROR_SERIES", html.escape("/".join(levels)))
+	return None
 
 
 # New series folders given out lately, {folder: when}: an episode of the same
@@ -3091,12 +3248,12 @@ def series_suggestion(torrent, current_dir):
 	return text, markup
 
 
-def series_placed(torrent_id, title, previous_dir, new=False):
+def series_placed(torrent_id, title, previous_dir, new=False, text_key=None):
 	"""The block that tells a torrent went straight to the folder of its
 	series (a new one for a series that had none), with the button that sends
 	it where it would have gone instead and the one that leaves it there and
-	takes both buttons away"""
-	text = get_text("SERIES_PLACED_NEW" if new else "SERIES_PLACED", html.escape(title))
+	takes both buttons away. text_key tells another folder (a movie's)"""
+	text = get_text(text_key or ("SERIES_PLACED_NEW" if new else "SERIES_PLACED"), html.escape(title))
 	markup = None
 	if previous_dir:
 		markup = InlineKeyboardMarkup()
@@ -3439,6 +3596,24 @@ def build_settings_notify():
 	return "\n".join(lines), settings_nav(markup)
 
 
+def movie_dir_label():
+	"""Where a movie added without asking goes"""
+	base = bot_settings.get("movie_dir")
+	if not base:
+		return get_text("MOVIE_DIR_NONE")
+	return get_text("MOVIE_DIR_SET", html.escape(base))
+
+
+def add_dir_template_rows(lines, markup, kind):
+	"""The folder template of kind in the settings: what it is, where it
+	sends the example release, and the buttons to change it or go back to
+	the built-in one"""
+	lines.append(get_text("SETTINGS_DIR_TEMPLATE", html.escape(dir_template(kind)), html.escape(dir_template_example(kind))))
+	markup.add(InlineKeyboardButton(f"↳ {get_text(f'BUTTON_DIR_TPL_EDIT_{kind.upper()}')}", callback_data=build_call("dirTplEdit", kind)))
+	if bot_settings.get(DIR_TEMPLATE_SETTINGS[kind]):
+		markup.add(InlineKeyboardButton(f"↳ {get_text(f'BUTTON_DIR_TPL_RESET_{kind.upper()}')}", callback_data=build_call("dirTplReset", kind)))
+
+
 def build_settings_add():
 	lines = [get_text("SETTINGS_ADD_TITLE"), "", get_text("SETTINGS_ADD_HELP"), ""]
 	markup = InlineKeyboardMarkup(row_width=1)
@@ -3456,10 +3631,16 @@ def build_settings_add():
 			markup.add(toggle_button("auto_move_series_external", "BUTTON_SETTING_AUTO_MOVE_SERIES_EXTERNAL", prefix="↳ "))
 			lines.append(get_text("SETTINGS_NEW_SERIES_DIR", new_series_dir_label()))
 			markup.add(InlineKeyboardButton(f"↳ {get_text('BUTTON_SETTING_NEW_SERIES_DIR')}", callback_data=build_call("newSerMenu", 0)))
+			if bot_settings.get("new_series_dir"):
+				add_dir_template_rows(lines, markup, "series")
 		else:
 			# What turning it on brings, the folder for new series included,
 			# which is only shown once it is on
 			lines.append(get_text("SETTINGS_AUTO_MOVE_SERIES_HINT"))
+		lines.append(get_text("SETTINGS_MOVIE_DIR", movie_dir_label()))
+		markup.add(InlineKeyboardButton(f"↳ {get_text('BUTTON_SETTING_MOVIE_DIR')}", callback_data=build_call("movDirMenu", 0)))
+		if bot_settings.get("movie_dir"):
+			add_dir_template_rows(lines, markup, "movie")
 	else:
 		lines.append(get_text("SETTINGS_ADD_ASKING"))
 	return "\n".join(lines), settings_nav(markup)
@@ -4452,6 +4633,19 @@ TEMPLATE_EXAMPLE_SERIES = "Breaking.Bad.2008.S01E03.720p.HDR.Castellano.HDTV.DD+
 TEMPLATE_EXAMPLE_SEASON = "Breaking.Bad.2008.S02.1080p.HDR.Castellano.WEB-DL.DD+5.1.H.264-NTb.mkv"
 
 
+def template_error_text(error):
+	"""What is wrong with a template, from the TemplateError it raised"""
+	if error.code == "unknown_field":
+		return get_text("TPL_ERROR_UNKNOWN_FIELD", html.escape(error.detail))
+	if error.code == "padding_not_allowed":
+		return get_text("TPL_ERROR_PADDING_NOT_ALLOWED", html.escape(error.detail))
+	if error.code == "invalid_char":
+		return get_text("TPL_ERROR_INVALID_CHAR", html.escape(error.detail))
+	if error.code == "padding_too_wide":
+		return get_text("TPL_ERROR_PADDING_TOO_WIDE", html.escape(error.detail))
+	return get_text("TPL_ERROR_INVALID")
+
+
 def render_templates_menu(chat_id, message_id):
 	template_movie = bot_settings.get("template_movie") or DEFAULT_MOVIE_TEMPLATE
 	template_series = bot_settings.get("template_series") or DEFAULT_SERIES_TEMPLATE
@@ -4494,10 +4688,21 @@ def pending_series_name(pending):
 	return series_name(torrent_data_name(data) or pending.get("name") or "", torrent_data_files(data))
 
 
-def ask_download_dir(chat_id, pending_id, name, thread_id=None, message_id=None, dir_page=0):
-	pending = get_pending_torrent(pending_id) or {}
+def add_suggestions(pending, name):
+	"""The folders offered first for a torrent about to be added, with the
+	line that explains them: the folders of its series, or, for a series that
+	has none yet or a movie, the one its folder template makes"""
 	series_name = pending_series_name(pending) or name
 	suggested = series_dirs(series_name)
+	if suggested:
+		return suggested, series_hint(series_name, suggested)
+	suggested = template_dirs(series_name, torrent_data_files(pending.get("data")))
+	return suggested, get_text("TEMPLATE_DIR_HINT") if suggested else ""
+
+
+def ask_download_dir(chat_id, pending_id, name, thread_id=None, message_id=None, dir_page=0):
+	pending = get_pending_torrent(pending_id) or {}
+	suggested, hint = add_suggestions(pending, name)
 	markup = build_dir_markup(
 		dir_call=lambda dir_id: build_call("addTo", pending_id, dir_id),
 		write_call=build_call("addNewDir", pending_id),
@@ -4507,7 +4712,6 @@ def ask_download_dir(chat_id, pending_id, name, thread_id=None, message_id=None,
 		suggested=suggested,
 	)
 	text = get_text("ADD_ASK_DIR", html.escape(name))
-	hint = series_hint(series_name, suggested)
 	if hint:
 		text = f"{text}\n\n{hint}"
 	if message_id:
@@ -4521,8 +4725,7 @@ def ask_add_category(chat_id, pending_id, name, thread_id=None, message_id=None,
 	so it is asked first; picking a folder by hand is still one button away,
 	and the folder of the series, when there is one, is offered before anything"""
 	pending = get_pending_torrent(pending_id) or {}
-	series_name = pending_series_name(pending) or name
-	suggested = series_dirs(series_name)
+	suggested, hint = add_suggestions(pending, name)
 	markup = build_category_markup(
 		cat_call=lambda cat_id: build_call("addCat", pending_id, cat_id),
 		cancel_call=build_call("cancelAdd", pending_id),
@@ -4535,7 +4738,6 @@ def ask_add_category(chat_id, pending_id, name, thread_id=None, message_id=None,
 				for directory in suggested],
 	)
 	text = get_text("ADD_ASK_CATEGORY", html.escape(name))
-	hint = series_hint(series_name, suggested)
 	if hint:
 		text = f"{text}\n\n{hint}"
 	if message_id:
@@ -5011,6 +5213,7 @@ def add_context(pending, download_dir, chat_id=None, thread_id=None, category=No
 	"""What an add is for: where it goes and where it is told. It is worked
 	out once, so an add that is retried later goes where it was going to go"""
 	series_title = None
+	movie_title = None
 	previous_dir = None
 	series_new = False
 	series_unknown = False
@@ -5026,9 +5229,16 @@ def add_context(pending, download_dir, chat_id=None, thread_id=None, category=No
 			series_title = series_identity(name)["title"]
 			previous_dir = download_dir
 			download_dir = series_dir
+		else:
+			files = torrent_data_files(pending.get("data"))
+			movie_dir = movie_folder(name, files)
+			if movie_dir and not same_dir(movie_dir, download_dir or ""):
+				movie_title = movie_fields(name, files)["title"]
+				previous_dir = download_dir
+				download_dir = movie_dir
 	return {"chat_id": chat_id, "thread_id": thread_id, "download_dir": download_dir, "category": category,
 			"automatic": automatic, "series_title": series_title, "previous_dir": previous_dir, "series_new": series_new,
-			"series_unknown": series_unknown}
+			"series_unknown": series_unknown, "movie_title": movie_title}
 
 
 def add_with_context(pending, context):
@@ -5044,24 +5254,27 @@ def add_with_context(pending, context):
 			release_new_series_folder(context["download_dir"])
 		raise
 	except TorrentClientError as e:
-		if not (context.get("series_new") and context.get("previous_dir")) or add_failure_is_temporary(e):
+		# A movie folder is most likely new too
+		new_folder = context.get("series_new") or context.get("movie_title")
+		if not (new_folder and context.get("previous_dir")) or add_failure_is_temporary(e):
 			raise
 		folder = context["download_dir"]
 		release_new_series_folder(folder)
-		warning(f"Cannot add {pending.get('name')} to the new series folder {folder}, adding it to {context['previous_dir']}: {e}")
+		warning(f"Cannot add {pending.get('name')} to the new folder {folder}, adding it to {context['previous_dir']}: {e}")
 		with _bot_adds_lock:
 			# It failed for good: nothing of that add can land late
 			for key in add_keys(pending["magnet"], pending["data"]):
 				_late_adds.pop(key, None)
-		context = dict(context, download_dir=context["previous_dir"], series_title=None, previous_dir=None, series_new=False)
+		failed_key = "MOVIE_DIR_FAILED" if context.get("movie_title") else "SERIES_NEW_DIR_FAILED"
+		context = dict(context, download_dir=context["previous_dir"], series_title=None, movie_title=None, previous_dir=None, series_new=False)
 		torrent = add_torrent_from_bot(late_add=context, magnet=pending["magnet"], torrent_data=pending["data"],
 								download_dir=context["download_dir"], category=context["category"] or None)
-		return added_message(torrent, **context, note=get_text("SERIES_NEW_DIR_FAILED", html.escape(folder), html.escape(str(e))))
+		return added_message(torrent, **context, note=get_text(failed_key, html.escape(folder), html.escape(str(e))))
 	return added_message(torrent, **context)
 
 
 def added_message(torrent, chat_id=None, thread_id=None, download_dir=None, category=None, automatic=False,
-				series_title=None, previous_dir=None, series_new=False, series_unknown=False, note=None):
+				series_title=None, previous_dir=None, series_new=False, series_unknown=False, movie_title=None, note=None):
 	"""The message that tells a torrent the bot added: (text, markup). note is
 	a line told right under the first one"""
 	if series_title:
@@ -5090,6 +5303,8 @@ def added_message(torrent, chat_id=None, thread_id=None, download_dir=None, cate
 	block, markup = None, None
 	if series_title:
 		block, markup = series_placed(torrent.id, series_title, previous_dir, series_new)
+	elif movie_title:
+		block, markup = series_placed(torrent.id, movie_title, previous_dir, text_key="MOVIE_PLACED")
 	elif automatic:
 		block, markup = series_suggestion(torrent, download_dir)
 	text = "\n".join(lines)
@@ -6073,22 +6288,25 @@ def handle_pending_input(message, pending):
 		try:
 			validate_template(text)
 		except TemplateError as e:
-			if e.code == "unknown_field":
-				error_text = get_text("TPL_ERROR_UNKNOWN_FIELD", html.escape(e.detail))
-			elif e.code == "padding_not_allowed":
-				error_text = get_text("TPL_ERROR_PADDING_NOT_ALLOWED", html.escape(e.detail))
-			elif e.code == "invalid_char":
-				error_text = get_text("TPL_ERROR_INVALID_CHAR", html.escape(e.detail))
-			elif e.code == "padding_too_wide":
-				error_text = get_text("TPL_ERROR_PADDING_TOO_WIDE", html.escape(e.detail))
-			else:
-				error_text = get_text("TPL_ERROR_INVALID")
-			send_message(chat_id, f"{error_text}\n\n{get_text('TPL_FIELDS_HELP')}", reply_markup=back_markup, thread_id=thread_id)
+			send_message(chat_id, f"{template_error_text(e)}\n\n{get_text('TPL_FIELDS_HELP')}", reply_markup=back_markup, thread_id=thread_id)
 			return
 		bot_settings.set(f"template_{kind}", text)
 		example = {"movie": TEMPLATE_EXAMPLE_MOVIE, "series": TEMPLATE_EXAMPLE_SERIES, "season": TEMPLATE_EXAMPLE_SEASON}[kind]
 		preview = parse_name(example) or "-"
 		send_message(chat_id, get_text("TPL_SAVED", html.escape(text), html.escape(example), html.escape(preview)), reply_markup=back_markup, thread_id=thread_id)
+	elif action == "dirTemplate":
+		kind = pending["kind"]
+		template = text.strip()
+		problem = dir_template_problem(template, kind)
+		if problem:
+			send_message(chat_id, f"{problem}\n\n{get_text(f'DIR_TPL_FIELDS_HELP_{kind.upper()}')}", reply_markup=back_markup, thread_id=thread_id)
+			return
+		bot_settings.set(DIR_TEMPLATE_SETTINGS[kind], template)
+		saved = get_text("DIR_TPL_SAVED", html.escape(template), html.escape(dir_template_example(kind)))
+		send_settings_menu(chat_id, thread_id=thread_id, prefix=saved, screen="add")
+	elif action == "movieDir":
+		bot_settings.set("movie_dir", text.rstrip("/") or "/")
+		send_settings_menu(chat_id, thread_id=thread_id, prefix=get_text("SETTINGS_UPDATED"), screen="add")
 	elif action == "massRatio":
 		limit = parse_ratio(text)
 		if limit is None:
@@ -7639,6 +7857,47 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 		elif command == "newSerNew":
 			ask_for_input(chat_id, user_id, "newSerDir", get_text("MOVE_NEW_DIR_ASK"), thread_id=thread_id, message_id=message_id,
 						back_call=settings_call("add"))
+
+		elif command == "movDirMenu":
+			markup = build_dir_markup(
+				dir_call=lambda dir_id: build_call("movDirSet", dir_id),
+				write_call=build_call("movDirNew"),
+				cancel_call=settings_call("add"),
+				page_parts=("movDirMenu",),
+				page=int(args[0]) if args else 0,
+			)
+			markup.keyboard.insert(0, [InlineKeyboardButton(get_text("BUTTON_MOVIE_DIR_NONE"), callback_data=build_call("movDirNone"))])
+			text = f"{get_text('MOVIE_DIR_ASK')}\n\n{get_text('MOVIE_DIR_CURRENT', movie_dir_label())}"
+			edit_message(chat_id, message_id, text, markup)
+
+		elif command == "movDirSet":
+			new_dir = get_dir_by_id(args[0])
+			if new_dir is not None:
+				bot_settings.set("movie_dir", new_dir.rstrip("/") or "/")
+			render_settings(chat_id, message_id, "add")
+
+		elif command == "movDirNone":
+			bot_settings.set("movie_dir", "")
+			render_settings(chat_id, message_id, "add")
+
+		elif command == "movDirNew":
+			ask_for_input(chat_id, user_id, "movieDir", get_text("MOVE_NEW_DIR_ASK"), thread_id=thread_id, message_id=message_id,
+						back_call=settings_call("add"))
+
+		elif command == "dirTplEdit":
+			kind = args[0] if args else None
+			if kind not in DIR_TEMPLATE_SETTINGS:
+				render_settings(chat_id, message_id, "add")
+			else:
+				current = get_text("TPL_ASK_CURRENT", html.escape(dir_template(kind)), html.escape(dir_template_example(kind)))
+				prompt = get_text(f"DIR_TPL_ASK_{kind.upper()}", f"{current}\n\n{get_text(f'DIR_TPL_FIELDS_HELP_{kind.upper()}')}")
+				ask_for_input(chat_id, user_id, "dirTemplate", prompt, thread_id=thread_id, message_id=message_id, kind=kind,
+							back_call=settings_call("add"))
+
+		elif command == "dirTplReset":
+			if args and args[0] in DIR_TEMPLATE_SETTINGS:
+				bot_settings.set(DIR_TEMPLATE_SETTINGS[args[0]], "")
+			render_settings(chat_id, message_id, "add")
 
 		elif command == "autoCatMenu":
 			markup = build_category_markup(
