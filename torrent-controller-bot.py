@@ -2931,7 +2931,9 @@ def new_series_folder_in(base, title):
 # {title}/Season {season}, the movies of a year together in {year}
 
 DEFAULT_NEW_SERIES_TEMPLATE = "{title}[ ({year})]"  # What a new series always got
-DEFAULT_MOVIE_DIR_TEMPLATE = "{title} ({year})"
+# One folder a year, every movie of it together. A folder named after the
+# movie would hold another one named after it: most movies bring their own
+DEFAULT_MOVIE_DIR_TEMPLATE = "{year}"
 DIR_TEMPLATE_SETTINGS = {"series": "new_series_template", "movie": "movie_dir_template"}
 DIR_TEMPLATE_DEFAULTS = {"series": DEFAULT_NEW_SERIES_TEMPLATE, "movie": DEFAULT_MOVIE_DIR_TEMPLATE}
 # The fields a folder can be named by. Anything else (the resolution, the
@@ -2988,12 +2990,18 @@ def render_dir_levels(template, fields):
 	return levels
 
 
+def series_dir_fields(identity):
+	"""The fields a folder template of a series is rendered with, from its
+	series_identity: a missing year or season is an empty field"""
+	return {"title": clean_folder_name(identity["title"]), "year": identity["year"] or "",
+			"season": "" if identity["season"] is None else str(identity["season"])}
+
+
 def new_series_levels(identity, template=None):
 	"""The folders a new series gets inside the folder for new series, see
 	render_dir_levels. A template that cannot name even the first one (it
 	wants the year of a series without one) leaves the one it always got"""
-	fields = {"title": clean_folder_name(identity["title"]), "year": identity["year"] or "",
-			"season": "" if identity["season"] is None else str(identity["season"])}
+	fields = series_dir_fields(identity)
 	return (render_dir_levels(template or dir_template("series"), fields)
 			or render_dir_levels(DEFAULT_NEW_SERIES_TEMPLATE, fields))
 
@@ -3021,22 +3029,22 @@ def movie_fields(name, files=None):
 	return {"title": title, "year": fields["year"]}
 
 
-def movie_folder(name, files=None, template=None):
-	"""The folder a movie goes to without asking: the one its template makes
-	inside the folder for movies. None without that folder, or when name is
-	no movie (see movie_fields)"""
+def movie_target(name, files=None, template=None):
+	"""Where a movie goes without asking, as (folder, title): the folder its
+	template makes inside the folder for movies, and the title it is told by.
+	(None, None) without that folder, or when name is no movie (see movie_fields)"""
 	base = (bot_settings.get("movie_dir") or "").strip()
 	fields = movie_fields(name, files) if base else None
 	if fields is None:
-		return None
+		return None, None
 	levels = render_dir_levels(template or dir_template("movie"), fields)
-	return new_series_folder_in(base, levels) if levels else None
+	return (new_series_folder_in(base, levels), fields["title"]) if levels else (None, None)
 
 
 def template_dirs(name, files=None):
 	"""The folder the templates make for a torrent that has no folder of its
 	own yet (a new series, a movie), offered first when the folder is asked"""
-	folder = new_series_folder(name) or movie_folder(name, files)
+	folder = new_series_folder(name) or movie_target(name, files)[0]
 	return [folder] if folder else []
 
 
@@ -3068,9 +3076,7 @@ def dir_template_problem(template, kind):
 			return get_text(f"DIR_TPL_ERROR_FIELDS_{kind.upper()}")
 		return template_error_text(e)
 	if kind == "series":
-		identity = series_identity(TEMPLATE_EXAMPLE_SERIES)
-		fields = {"title": identity["title"], "year": identity["year"], "season": str(identity["season"])}
-		levels = render_dir_levels(template, fields)
+		levels = render_dir_levels(template, series_dir_fields(series_identity(TEMPLATE_EXAMPLE_SERIES)))
 		folder = "/series"
 		found = 0 < len(levels) <= SERIES_TEMPLATE_MAX_LEVELS
 		for level in levels:
@@ -3604,6 +3610,25 @@ def movie_dir_label():
 	return get_text("MOVIE_DIR_SET", html.escape(base))
 
 
+def add_new_series_dir_rows(lines, markup, label=None):
+	"""The folder for new series in the settings, with its template once
+	there is one. label replaces the usual one: when the bot asks, nothing
+	"stays where it is downloaded", an unset folder is just not set"""
+	lines.append(get_text("SETTINGS_NEW_SERIES_DIR", label or new_series_dir_label()))
+	markup.add(InlineKeyboardButton(f"↳ {get_text('BUTTON_SETTING_NEW_SERIES_DIR')}", callback_data=build_call("newSerMenu", 0)))
+	if bot_settings.get("new_series_dir"):
+		add_dir_template_rows(lines, markup, "series")
+
+
+def add_movie_dir_rows(lines, markup, label=None):
+	"""The folder for movies in the settings, with its template once there
+	is one. label as in add_new_series_dir_rows"""
+	lines.append(get_text("SETTINGS_MOVIE_DIR", label or movie_dir_label()))
+	markup.add(InlineKeyboardButton(f"↳ {get_text('BUTTON_SETTING_MOVIE_DIR')}", callback_data=build_call("movDirMenu", 0)))
+	if bot_settings.get("movie_dir"):
+		add_dir_template_rows(lines, markup, "movie")
+
+
 def add_dir_template_rows(lines, markup, kind):
 	"""The folder template of kind in the settings: what it is, where it
 	sends the example release, and the buttons to change it or go back to
@@ -3629,20 +3654,21 @@ def build_settings_add():
 		markup.add(toggle_button("auto_move_series", "BUTTON_SETTING_AUTO_MOVE_SERIES", prefix="↳ "))
 		if bot_settings.get("auto_move_series"):
 			markup.add(toggle_button("auto_move_series_external", "BUTTON_SETTING_AUTO_MOVE_SERIES_EXTERNAL", prefix="↳ "))
-			lines.append(get_text("SETTINGS_NEW_SERIES_DIR", new_series_dir_label()))
-			markup.add(InlineKeyboardButton(f"↳ {get_text('BUTTON_SETTING_NEW_SERIES_DIR')}", callback_data=build_call("newSerMenu", 0)))
-			if bot_settings.get("new_series_dir"):
-				add_dir_template_rows(lines, markup, "series")
+			add_new_series_dir_rows(lines, markup)
 		else:
 			# What turning it on brings, the folder for new series included,
 			# which is only shown once it is on
 			lines.append(get_text("SETTINGS_AUTO_MOVE_SERIES_HINT"))
-		lines.append(get_text("SETTINGS_MOVIE_DIR", movie_dir_label()))
-		markup.add(InlineKeyboardButton(f"↳ {get_text('BUTTON_SETTING_MOVIE_DIR')}", callback_data=build_call("movDirMenu", 0)))
-		if bot_settings.get("movie_dir"):
-			add_dir_template_rows(lines, markup, "movie")
+		add_movie_dir_rows(lines, markup)
 	else:
 		lines.append(get_text("SETTINGS_ADD_ASKING"))
+		# When asking, the folder its template gives a new series or a movie
+		# is offered first (✨): set here too, or only by turning the
+		# automatic download on and off again
+		lines.append("")
+		lines.append(get_text("SETTINGS_ASKING_TEMPLATES_HELP"))
+		add_new_series_dir_rows(lines, markup, None if bot_settings.get("new_series_dir") else get_text("FOLDER_NOT_SET"))
+		add_movie_dir_rows(lines, markup, None if bot_settings.get("movie_dir") else get_text("FOLDER_NOT_SET"))
 	return "\n".join(lines), settings_nav(markup)
 
 
@@ -5230,10 +5256,9 @@ def add_context(pending, download_dir, chat_id=None, thread_id=None, category=No
 			previous_dir = download_dir
 			download_dir = series_dir
 		else:
-			files = torrent_data_files(pending.get("data"))
-			movie_dir = movie_folder(name, files)
+			movie_dir, title = movie_target(name, torrent_data_files(pending.get("data")))
 			if movie_dir and not same_dir(movie_dir, download_dir or ""):
-				movie_title = movie_fields(name, files)["title"]
+				movie_title = title
 				previous_dir = download_dir
 				download_dir = movie_dir
 	return {"chat_id": chat_id, "thread_id": thread_id, "download_dir": download_dir, "category": category,

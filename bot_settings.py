@@ -29,17 +29,19 @@ DEFAULTS = {
 	"auto_replace": False,  # Only used when auto_rename is enabled: on completion, replaces the torrent holding its name
 	"auto_move_series": False,  # Episodes added without asking go straight to the folder of their series
 	"auto_move_series_external": False,  # Only used when auto_move_series is enabled
-	# Only used when auto_move_series is enabled: a series with no folder yet
-	# goes to a new one named after it in here. "" = it stays where it was going
+	# A series with no folder yet goes to a new one named after it in here:
+	# without asking when auto_move_series is enabled, offered first when the
+	# bot asks for the folder. "" = it stays where it was going
 	"new_series_dir": "",
 	# How the folder of a new series is named inside new_series_dir, where a
 	# "/" makes one folder inside another ({title}/Season {season}).
 	# "" = the built-in one, "Title (Year)"
 	"new_series_template": "",
-	# Only used when auto_download is enabled: a movie goes to a folder made
-	# from movie_dir_template in here. "" = it stays where it was going
+	# A movie added without asking goes to a folder made from
+	# movie_dir_template in here, offered first when the bot asks for the
+	# folder. "" = it stays where it was going
 	"movie_dir": "",
-	"movie_dir_template": "",  # "" = the built-in one, "Title (Year)"
+	"movie_dir_template": "",  # "" = the built-in one, a folder per year
 	"low_space_warning": True,
 	# The automatic mover, see auto_mover.py: when the source folder runs low
 	# on space, the torrents finished longest ago go to the same place under

@@ -187,10 +187,10 @@ Si guardas las temporadas en subcarpetas (`Mad Men/Season 01`), un episodio de l
 
 ## Plantillas de carpeta
 
-Con la descarga automática, cada serie nueva y cada película pueden ir a una carpeta con el nombre que tú decidas, escrito como las plantillas de renombrado. Se configuran en `/settings` → 📥 Al añadir:
+Cada serie nueva y cada película pueden ir a una carpeta con el nombre que tú decidas, escrito como las plantillas de renombrado: directamente con la descarga automática, o como primera opción cuando el bot te pregunta la carpeta. Se configuran en `/settings` → 📥 Al añadir:
 
 - **Series nuevas**: debajo de «Carpeta de series nuevas», ✏️ Plantilla de carpeta de series. Por defecto es `{titulo}[ ({año})]`, el nombre de siempre. Con `{titulo}/Temporada {temporada}`, el primer episodio de la tercera temporada de *The Bear* va a `/ssd/SERIES/The Bear/Temporada 3`, y la temporada siguiente, a `Temporada 4`, al lado.
-- **Películas**: con 🎬 Carpeta de películas (sin fijar por defecto), cada película va a una carpeta dentro de esa con el nombre de ✏️ Plantilla de carpeta de películas: por defecto `{titulo} ({año})`, y con `{año}`, todas las de un mismo año juntas (`/media/PELIS/1999`).
+- **Películas**: con 🎬 Carpeta de películas (sin fijar por defecto), cada película va a una carpeta dentro de esa con el nombre de ✏️ Plantilla de carpeta de películas: por defecto `{año}`, todas las de un mismo año juntas (`/media/PELIS/1999`), y con `{titulo} ({año})`, una carpeta para cada una.
 
 <!-- dockerhub:skip -->
 - La `/` separa una carpeta de la que va dentro. Los campos son `{titulo}`, `{año}` y, en series, `{temporada}` (`{temporada.2}` rellena con ceros: `01`). Los corchetes funcionan como en las plantillas de renombrado.
@@ -198,7 +198,7 @@ Con la descarga automática, cada serie nueva y cada película pueden ir a una c
 - Si a un torrent le falta un dato, se queda en la última carpeta que sí se puede formar: un pack de varias temporadas va a la carpeta de la serie, y una serie sin año con `{titulo} ({año})` recibe la carpeta de siempre.
 - Solo va a la carpeta de películas lo que el bot reconoce sin dudas como una película: con año y con vídeo. De un magnet no se ven los archivos, así que su nombre tiene que decir la resolución, el origen o el códec. Un disco o un libro con año se quedan donde iban.
 - El mensaje lleva el botón ↩️ Deshacer, que lo devuelve a la carpeta automática. Si el gestor no puede crear la carpeta, se descarga donde iba a ir y el mensaje lo explica.
-- Al elegir la carpeta a mano, la que le toca según la plantilla sale la primera, marcada con ✨, salvo que la serie ya tenga carpeta.
+- Cuando el bot te pregunta la carpeta, la que le toca según la plantilla sale la primera, marcada con ✨, salvo que la serie ya tenga carpeta. Con la descarga automática desactivada, las dos carpetas y sus plantillas están en la misma pantalla de ajustes.
 <!-- /dockerhub:skip -->
 
 ## Mover automático
