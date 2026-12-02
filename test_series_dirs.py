@@ -1509,14 +1509,14 @@ check("external ones are only moved with the external toggle", [c for c in CLIEN
 
 # Its setting
 fresh(auto_download=True, auto_move_series=False)
-text, markup = bot.build_settings("add")
+text, markup = bot.build_settings("addSeries")
 check("hidden while the automatic move is off", bot.build_call("newSerMenu", 0) in [c for _, c in buttons(markup)], False)
 bot_settings.set("auto_move_series", True)
-text, markup = bot.build_settings("add")
+text, markup = bot.build_settings("addSeries")
 calls = [c for _, c in buttons(markup)]
-check("shown under it", calls.index(bot.build_call("newSerMenu", 0)),
-	calls.index(bot.build_call("toggleSetting", "auto_move_series_external")) + 1)
-check("telling it is not set", bot.get_text("SETTINGS_NEW_SERIES_DIR", bot.get_text("NEW_SERIES_DIR_NONE")) in text, True)
+check("shown with it, the first one", calls[0], bot.build_call("newSerMenu", 0))
+check("telling it is not set", bot.get_text("SETTINGS_PLACE_DIR", bot.get_text("FOLDER_NOT_SET")) in text, True)
+check("and where new series go meanwhile", bot.get_text("PLACE_SERIES_NEW_UNSET") in text, True)
 press(bot.build_call("newSerMenu", 0))
 kind, text, markup = last()
 check("its screen explains it", text.startswith(bot.get_text("NEW_SERIES_DIR_ASK")), True)
@@ -1525,7 +1525,7 @@ bot_settings.set("favorite_dirs", ["/ssd/SERIES"])
 press(bot.build_call("newSerMenu", 0))
 press(bot.build_call("newSerSet", bot.get_dir_id("/ssd/SERIES")))
 check("a folder is picked", bot_settings.get("new_series_dir"), "/ssd/SERIES")
-check("back on the add screen telling it", bot.get_text("SETTINGS_NEW_SERIES_DIR", bot.get_text("NEW_SERIES_DIR_SET", "/ssd/SERIES")) in last()[1], True)
+check("back on the series screen telling it", bot.get_text("SETTINGS_PLACE_DIR", "<code>/ssd/SERIES</code>") in last()[1], True)
 press(bot.build_call("newSerNone"))
 check("and dropped", bot_settings.get("new_series_dir"), "")
 check("the telemetry says it is not used", bot.collect_telemetry_metrics()["new_series_dir"], False)
@@ -1539,23 +1539,23 @@ SCREENS.clear()
 bot.pending_inputs.clear()
 press(bot.build_call("newSerNew"))
 pending = bot.pop_pending_input(1, 1)
-check("typing it can be cancelled back to the add screen", pending["back_call"], bot.settings_call("add"))
+check("typing it can be cancelled back to the series screen", pending["back_call"], bot.settings_call("addSeries"))
 message = type("M", (), {"chat": type("C", (), {"id": 1})(), "message_thread_id": None, "text": "/ssd/SERIES/", "message_id": 9,
 						"from_user": type("U", (), {"id": 1})()})()
 bot.handle_pending_input(message, pending)
 check("a typed folder is saved without its trailing slash", bot_settings.get("new_series_dir"), "/ssd/SERIES")
-check("and the add screen comes back telling it", bot.get_text("NEW_SERIES_DIR_SET", "/ssd/SERIES") in SCREENS[-1][1], True)
+check("and the series screen comes back telling it", bot.get_text("SETTINGS_PLACE_DIR", "<code>/ssd/SERIES</code>") in SCREENS[-1][1], True)
 
 # Found while the series move is off
 fresh(auto_download=True, auto_move_series=False)
-text, markup = bot.build_settings("add")
-check("with the series move off, the screen says what turning it on brings", bot.get_text("SETTINGS_AUTO_MOVE_SERIES_HINT") in text, True)
+text, markup = bot.build_settings("addSeries")
+check("with the series move off, the screen says what turning it on brings", bot.get_text("PLACE_SERIES_OFF") in text, True)
 bot_settings.set("auto_move_series", True)
-text, markup = bot.build_settings("add")
-check("and stops saying it once it is on", bot.get_text("SETTINGS_AUTO_MOVE_SERIES_HINT") in text, False)
+text, markup = bot.build_settings("addSeries")
+check("and stops saying it once it is on", bot.get_text("PLACE_SERIES_OFF") in text, False)
 bot_settings.set("auto_download", False)
-text, markup = bot.build_settings("add")
-check("nor while the bot asks for the folder", bot.get_text("SETTINGS_AUTO_MOVE_SERIES_HINT") in text, False)
+text, markup = bot.build_settings("addSeries")
+check("nor while the bot asks for the folder", bot.get_text("PLACE_SERIES_OFF") in text, False)
 
 # The folder of one series is not the folder of every new series
 fresh(auto_download=True, auto_move_series=True, favorite_dirs=["/media/SERIES", "/media/SERIES/Chicago Fire"])
@@ -1571,11 +1571,11 @@ check("picking a series folder warns instead of saving", (bot_settings.get("new_
 check("offering another folder first, then using it anyway, then cancel", buttons(markup), [
 	(bot.get_text("BUTTON_NEW_SERIES_DIR_OTHER"), bot.build_call("newSerMenu", 0)),
 	(bot.get_text("BUTTON_NEW_SERIES_DIR_FORCE"), bot.build_call("newSerForce", bot.get_dir_id("/media/SERIES/Chicago Fire"))),
-	(bot.get_text("BUTTON_CANCEL"), bot.settings_call("add"))])
+	(bot.get_text("BUTTON_CANCEL"), bot.settings_call("addSeries"))])
 press(buttons(markup)[1][1])
 check("using it anyway saves it", bot_settings.get("new_series_dir"), "/media/SERIES/Chicago Fire")
 press(bot.build_call("newSerSet", bot.get_dir_id("/media/SERIES")))
-check("a general folder is saved straight away", (bot_settings.get("new_series_dir"), last()[1].startswith(bot.get_text("SETTINGS_ADD_TITLE"))), ("/media/SERIES", True))
+check("a general folder is saved straight away", (bot_settings.get("new_series_dir"), last()[1].startswith(bot.get_text("PLACE_SERIES_TITLE"))), ("/media/SERIES", True))
 SCREENS.clear()
 bot.pending_inputs.clear()
 press(bot.build_call("newSerNew"))
@@ -1617,36 +1617,38 @@ fresh()
 text, markup = bot.build_settings("add")
 check("off by default", bot.auto_move_series_enabled(), False)
 check("the add screen tells the bot asks", bot.get_text("SETTINGS_ADD_ASKING") in text, True)
-toggles = [c for _, c in buttons(markup)]
-check("no toggle while the automatic download is off", bot.build_call("toggleSetting", "auto_move_series") in toggles, False)
-press(bot.build_call("toggleSetting", "auto_download"))
-toggles = [c for _, c in buttons(last()[2])]
-check("the toggle shows up under the automatic download", bot.build_call("toggleSetting", "auto_move_series") in toggles, True)
-check("right after its other options",
-	toggles.index(bot.build_call("toggleSetting", "auto_move_series")), toggles.index(bot.build_call("autoDirMenu", 0)) + 1)
-check("as one of them", [t for t, c in buttons(last()[2]) if c == bot.build_call("toggleSetting", "auto_move_series")][0].startswith("↳ "), True)
-check("the external one is hidden while it is off", bot.build_call("toggleSetting", "auto_move_series_external") in toggles, False)
-press(bot.build_call("toggleSetting", "auto_move_series"))
+check("with the mode in use marked", buttons(markup)[:2], [
+	(bot.get_text("BUTTON_ADD_MODE_AUTO"), bot.build_call("addMode", "auto")),
+	("✅ " + bot.get_text("BUTTON_ADD_MODE_ASK"), bot.build_call("addMode", "ask"))])
+TOGGLE = bot.build_call("toggleSetting", "auto_move_series")
+EXTERNAL = bot.build_call("toggleSetting", "auto_move_series_external")
+series_calls = lambda: [c for _, c in buttons(bot.build_settings("addSeries")[1])]
+check("no toggle while the bot asks", TOGGLE in series_calls(), False)
+press(bot.build_call("addMode", "auto"))
+check("the automatic mode is on and marked", (bot_settings.get("auto_download"), button_texts(last()[2])[:2]),
+	(True, ["✅ " + bot.get_text("BUTTON_ADD_MODE_AUTO"), bot.get_text("BUTTON_ADD_MODE_ASK")]))
+press(bot.build_call("addMode", "auto"))
+check("pressing the mode in use changes nothing", bot_settings.get("auto_download"), True)
+press(bot.build_call("addMode", "nope"))
+check("nor does an unknown one", bot_settings.get("auto_download"), True)
+check("the series go with everything else", bot.get_text("PLACE_SERIES", bot.get_text("PLACE_WITH_THE_REST")) in last()[1], True)
+check("the toggle shows up on the series screen, alone", series_calls()[:-2], [TOGGLE])
+press(TOGGLE)
 check("turning it on", bot.auto_move_series_enabled(), True)
-check("the screen tells it is on", bot.get_text("SETTINGS_AUTO_MOVE_SERIES", bot.get_text("SETTINGS_AUTO_MOVE_SERIES_ON",
-	bot.get_text("AUTO_RENAME_SOURCE_BOT"))) in last()[1], True)
-check("and the toggles stay on the add screen", last()[1].startswith(bot.get_text("SETTINGS_ADD_TITLE")), True)
+check("the toggles stay on the series screen", last()[1].startswith(bot.get_text("PLACE_SERIES_TITLE")), True)
+check("which tells what it does", bot.get_text("PLACE_SERIES_KNOWN_AUTO") in last()[1], True)
 check("only for the bot's own adds", bot.auto_move_series_enabled(external=True), False)
-text, markup = last()[1], last()[2]
-check("the settings tell it is on, for the bot's adds",
-	bot.get_text("SETTINGS_AUTO_MOVE_SERIES", bot.get_text("SETTINGS_AUTO_MOVE_SERIES_ON", bot.get_text("AUTO_RENAME_SOURCE_BOT"))) in text, True)
-check("the external toggle shows up", bot.build_call("toggleSetting", "auto_move_series_external") in [c for _, c in buttons(markup)], True)
-press(bot.build_call("toggleSetting", "auto_move_series_external"))
+check("the add screen tells it too", bot.get_text("PLACE_SERIES", bot.get_text("PLACE_WITH_ITS_EPISODES")) in bot.build_settings("add")[0], True)
+check("the external toggle shows up", series_calls()[:-2], [bot.build_call("newSerMenu", 0), TOGGLE, EXTERNAL])
+press(EXTERNAL)
 check("external on", bot.auto_move_series_enabled(external=True), True)
-check("the settings tell both",
-	bot.get_text("SETTINGS_AUTO_MOVE_SERIES_ON", bot.get_text("AUTO_RENAME_SOURCE_ALL")) in last()[1], True)
-press(bot.build_call("toggleSetting", "auto_download"))
-check("turning the automatic download off turns it off", (bot.auto_move_series_enabled(), bot.auto_move_series_enabled(external=True)), (False, False))
+press(bot.build_call("addMode", "ask"))
+check("asking turns it off", (bot.auto_move_series_enabled(), bot.auto_move_series_enabled(external=True)), (False, False))
 check("and the add screen goes back to asking", bot.get_text("SETTINGS_ADD_ASKING") in last()[1], True)
 check("the telemetry agrees", (bot.collect_telemetry_metrics()["auto_move_series"], bot.collect_telemetry_metrics()["auto_move_series_external"]), (False, False))
 press(bot.build_call("toggleSetting", "auto_download"))
-check("turning it back on brings it back as it was", (bot.auto_move_series_enabled(), bot.auto_move_series_enabled(external=True)), (True, True))
-press(bot.build_call("toggleSetting", "auto_move_series"))
+check("a button of an older message still turns it back on as it was", (bot.auto_move_series_enabled(), bot.auto_move_series_enabled(external=True)), (True, True))
+press(TOGGLE)
 check("turning it off turns external off too", bot_settings.get("auto_move_series_external"), False)
 check("so it never stays on while hidden", bot.auto_move_series_enabled(external=True), False)
 
@@ -1675,16 +1677,16 @@ labels = button_texts(last()[2])
 check("the limits row leads to the limits", labels[0], bot.get_text("SETTINGS_ROW_LIMITS"))
 check("where the speed row tells the speed", button_texts(bot.build_settings("limits")[1])[0], bot.get_text("SETTINGS_ROW_SPEED", bot.get_text("NO_LIMIT")))
 check("the notices row counts them", labels[1], bot.get_text("SETTINGS_ROW_NOTIFY", 2, 4))
-check("the add row tells the mode", labels[2], bot.get_text("SETTINGS_ROW_ADD", bot.get_text("ADD_MODE_ASK")))
+check("the add row tells what it is", labels[2], bot.get_text("SETTINGS_ROW_ADD"))
 check("the rename row tells its state", labels[3], bot.get_text("SETTINGS_ROW_RENAME", "❌"))
 check("the favorites row counts them", labels[4], bot.get_text("SETTINGS_ROW_FAV_DIRS", 0))
 check("an unknown screen is the main one", title_of(screen(bot.build_call("settings", "nope"))[0]), bot.get_text("SETTINGS_TITLE", "Fake 1.0"))
 
-titles = {"limits": "SETTINGS_LIMITS_TITLE", "speed": "SETTINGS_SPEED_TITLE", "notify": "SETTINGS_NOTIFY_TITLE", "add": "SETTINGS_ADD_TITLE", "rename": "SETTINGS_RENAME_TITLE"}
+titles = {"limits": "SETTINGS_LIMITS_TITLE", "speed": "SETTINGS_SPEED_TITLE", "notify": "SETTINGS_NOTIFY_TITLE", "add": "SETTINGS_ADD_TITLE", "addSeries": "PLACE_SERIES_TITLE", "addMovies": "PLACE_MOVIES_TITLE", "rename": "SETTINGS_RENAME_TITLE"}
 for name, key in titles.items():
 	text, calls = screen(bot.build_call("settings", name))
 	check(f"the {name} screen has its title", title_of(text), bot.get_text(key))
-	parent = "limits" if name == "speed" else "main"
+	parent = {"speed": "limits", "addSeries": "add", "addMovies": "add"}.get(name, "main")
 	check(f"the {name} screen goes back to the {parent} one", calls[-2:], [bot.build_call("settings", parent), bot.build_call("cerrar")])
 	for call in calls:
 		if call.startswith("toggleSetting"):
@@ -1717,22 +1719,25 @@ press(bot.build_call("autoDirDefault"))
 check("picking the default goes back to the add screen", title_of(last()[1]), bot.get_text("SETTINGS_ADD_TITLE"))
 press(bot.build_call("autoDirSet", bot.get_dir_id("/media/incoming")))
 check("picking a folder goes back to the add screen", title_of(last()[1]), bot.get_text("SETTINGS_ADD_TITLE"))
-check("telling it", bot.get_text("SETTINGS_AUTO_DIR", "<code>/media/incoming</code>") in last()[1], True)
-check("the add row tells it adds without asking", button_texts(bot.build_settings()[1])[2],
-	bot.get_text("SETTINGS_ROW_ADD", bot.get_text("ADD_MODE_AUTO")))
+check("telling it", bot.get_text("PLACE_REST", "<code>/media/incoming</code>") in last()[1], True)
 bot.client.supports_categories = True
 CLIENT.categories = [("Series", "/media/SERIES")]
 text, calls = screen(bot.build_call("settings", "add"))
-check("the automatic category lives in the add screen too", bot.build_call("autoCatMenu") in calls, True)
-text, calls = screen(bot.build_call("autoCatMenu"))
-check("its picker goes back to the add screen", bot.build_call("settings", "add") in calls, True)
+check("with categories, everything else has a screen", bot.settings_call("addOther") in calls, True)
+text, calls = screen(bot.settings_call("addOther"))
+check("with the folder and the category", calls, [bot.build_call("autoDirMenu", 0), bot.build_call("autoCatMenu"), bot.settings_call("add"), bot.build_call("cerrar")])
+for call in (bot.build_call("autoDirMenu", 0), bot.build_call("autoCatMenu")):
+	check(f"{call} goes back to it", bot.settings_call("addOther") in screen(call)[1], True)
 press(bot.build_call("autoCatSet", bot.get_cat_id("Series")))
-check("picking a category goes back to the add screen", title_of(last()[1]), bot.get_text("SETTINGS_ADD_TITLE"))
+check("picking a category goes back to it", title_of(last()[1]), bot.get_text("PLACE_REST_TITLE"))
+text, calls = screen(bot.settings_call("add"))
+check("then the add screen tells the category decides, not the folders", (bot.get_text("SETTINGS_ADD_CATEGORY", "Series") in text, "📺" in text), (True, False))
+check("without saying that it goes by what it is", bot.get_text("SETTINGS_ADD_AUTO") in text, False)
 bot.client.supports_categories = False
+check("without categories that screen is the add one", title_of(screen(bot.settings_call("addOther"))[0]), bot.get_text("SETTINGS_ADD_TITLE"))
 fresh(auto_download=False)
 text, calls = screen(bot.build_call("settings", "add"))
-check("without the automatic download its options are hidden, but for the folders the templates make",
-	[c for c in calls if c != bot.build_call("toggleSetting", "auto_download")][:-2], [bot.build_call("newSerMenu", 0), bot.build_call("movDirMenu", 0)])
+check("when the bot asks there is no place for everything else", calls[2:-2], [bot.settings_call("addSeries"), bot.settings_call("addMovies")])
 
 text, calls = screen(bot.build_call("settings", "rename"))
 check("the templates live in the rename screen", bot.build_call("tplMenu") in calls, True)
@@ -1971,42 +1976,73 @@ bot.ask_download_dir(1, pending_id, MATRIX)
 check("without templates, nothing is offered", ("✨" in last()[1], series_buttons(last()[2])), (False, []))
 
 # --- The settings ---------------------------------------------------------------
+def order_buttons(kind):
+	return buttons(bot.build_dir_order(kind)[1])[:-2]
+
+
+ORDER_MOVIES, ORDER_SERIES = bot.build_call("dirTplMenu", "movie"), bot.build_call("dirTplMenu", "series")
 fresh(auto_download=True)
-text, markup = bot.build_settings_add()
-check("the folder for movies is always there with the automatic download", (bot.get_text("BUTTON_SETTING_MOVIE_DIR") in " ".join(button_texts(markup)),
-	bot.get_text("SETTINGS_MOVIE_DIR", bot.get_text("MOVIE_DIR_NONE")) in text), (True, True))
-check("its template only once there is one", bot.build_call("dirTplEdit", "movie") in [d for _, d in buttons(markup)], False)
+text, markup = bot.build_settings("addMovies")
+check("the folder for movies, unset", (buttons(markup)[0], bot.get_text("PLACE_MOVIES_UNSET") in text),
+	((bot.get_text("BUTTON_PLACE_DIR"), bot.build_call("movDirMenu", 0)), True))
+check("its order only once there is one", ORDER_MOVIES in [d for _, d in buttons(markup)], False)
 press(bot.build_call("movDirMenu", 0))
 check("the folder is picked like any other, or none", button_texts(last()[2])[0], bot.get_text("BUTTON_MOVIE_DIR_NONE"))
+check("and cancelled back to its screen", bot.settings_call("addMovies") in [d for _, d in buttons(last()[2])], True)
 press(bot.build_call("movDirSet", bot.get_dir_id("/media/PELIS/")))
-check("picked", bot_settings.get("movie_dir"), "/media/PELIS")
-text, markup = bot.build_settings_add()
-check("then its template is shown with its example", bot.get_text("SETTINGS_DIR_TEMPLATE", "{year}", "/media/PELIS/2026") in text, True)
-check("with the button to change it, and none to reset the built-in one", [d for _, d in buttons(markup) if d.startswith("dirTpl")],
-	[bot.build_call("dirTplEdit", "movie")])
+check("picked", (bot_settings.get("movie_dir"), last()[1].startswith(bot.get_text("PLACE_MOVIES_TITLE"))), ("/media/PELIS", True))
+check("then its order is shown with its example", (bot.get_text("SETTINGS_PLACE_ORDER", bot.get_text("DIR_ORDER_MOVIE_0")) in last()[1],
+	bot.get_text("SETTINGS_PLACE_EXAMPLE", "1999") in last()[1]), (True, True))
+check("with the button to change it", ORDER_MOVIES in [d for _, d in buttons(last()[2])], True)
+check("and the add screen tells the folder", bot.get_text("PLACE_MOVIES", "<code>/media/PELIS</code>") in bot.build_settings("add")[0], True)
+press(ORDER_MOVIES)
+check("the orders are buttons with what they make, the one in use marked", button_texts(last()[2])[:-2],
+	["✅ 1999", "The Matrix (1999)", "1999/The Matrix (1999)", bot.get_text("BUTTON_DIR_ORDER_CUSTOM")])
+for index, (_, call) in enumerate(order_buttons("movie")[:-1]):
+	press(call)
+	check(f"movie order {index} is set, back on the movies screen", (bot.dir_template_preset("movie"), last()[1].startswith(bot.get_text("PLACE_MOVIES_TITLE"))), (index, True))
+	check(f"movie order {index} makes what its button says", bot.movie_target(MATRIX)[0],
+		"/media/PELIS/" + order_buttons("movie")[index][0].replace("✅ ", ""))
+	check(f"movie order {index} is a valid template", bot.dir_template_problem(bot.dir_template("movie"), "movie"), None)
+press(bot.build_call("dirTplSet", "movie", 0))
+check("the first one is the built-in one", bot_settings.get("movie_dir_template"), "")
+for call in (bot.build_call("dirTplSet", "movie", 9), bot.build_call("dirTplSet", "movie", "x"), bot.build_call("dirTplSet", "nope", 1), bot.build_call("dirTplMenu", "nope")):
+	press(call)
+	check(f"{call} changes nothing", bot_settings.get("movie_dir_template"), "")
+pending = typed("{year} - {title}", bot.build_call("dirTplEdit", "movie"))
+check("a typed order is saved as typed", bot_settings.get("movie_dir_template"), "{year} - {title}")
+check("cancelling it goes back to the orders", pending["back_call"], ORDER_MOVIES)
+check("told in the language of the user, with its example", last()[1].startswith(bot.get_text("DIR_TPL_SAVED", "{año} - {titulo}", "/media/PELIS/1999 - The Matrix")), True)
+check("then custom is the one marked", (button_texts(bot.build_dir_order("movie")[1])[3], bot.get_text("DIR_ORDER_CUSTOM", "{año} - {titulo}") in bot.build_dir_order("movie")[0]),
+	("✅ " + bot.get_text("BUTTON_DIR_ORDER_CUSTOM"), True))
+typed("{Año}/{ titulo } ({year})", bot.build_call("dirTplEdit", "movie"))
+check("one of the orders typed in any language is that order", bot.dir_template_preset("movie"), 2)
 typed("{año}", bot.build_call("dirTplEdit", "movie"))
-check("a typed template is saved", bot_settings.get("movie_dir_template"), "{año}")
-check("told with its example, on the settings", last()[1].startswith(bot.get_text("DIR_TPL_SAVED", "{año}", "/media/PELIS/2026")), True)
-check("which now can go back to the built-in one", bot.build_call("dirTplReset", "movie") in [d for _, d in buttons(last()[2])], True)
 typed("{año}/{resolucion}", bot.build_call("dirTplEdit", "movie"))
 check("a wrong one is refused with its reason", last()[1].startswith(bot.get_text("DIR_TPL_ERROR_FIELDS_MOVIE")), True)
 check("and not saved", bot_settings.get("movie_dir_template"), "{año}")
 typed("{año}\\{titulo}", bot.build_call("dirTplEdit", "movie"))
 check("a backslash is told as such", last()[1].startswith(bot.get_text("DIR_TPL_ERROR_INVALID_CHAR", "\\")), True)
-press(bot.build_call("dirTplReset", "movie"))
-check("reset", bot_settings.get("movie_dir_template"), "")
+check("the built-in one is shown in the language of the user", bot.localized_template("{title}[ ({year})]/Season {season.2}"), "{titulo}[ ({año})]/Season {temporada.2}")
 press(bot.build_call("movDirNone"))
 check("and the folder for movies can be dropped", bot_settings.get("movie_dir"), "")
 typed("/media/CINE/", bot.build_call("movDirNew"))
-check("or typed", bot_settings.get("movie_dir"), "/media/CINE")
+check("or typed", (bot_settings.get("movie_dir"), bot.get_text("PLACE_MOVIES_TITLE") in last()[1]), ("/media/CINE", True))
 
 fresh(auto_download=True, auto_move_series=True)
-text, markup = bot.build_settings_add()
-check("the series template only once there is a folder for new series", bot.build_call("dirTplEdit", "series") in [d for _, d in buttons(markup)], False)
+check("the series order only once there is a folder for new series", ORDER_SERIES in [d for _, d in buttons(bot.build_settings("addSeries")[1])], False)
 bot_settings.set("new_series_dir", "/ssd/SERIES")
-text, markup = bot.build_settings_add()
-check("then it is there", bot.build_call("dirTplEdit", "series") in [d for _, d in buttons(markup)], True)
-check("with its example", bot.get_text("SETTINGS_DIR_TEMPLATE", "{title}[ ({year})]", "/ssd/SERIES/Breaking Bad (2008)") in text, True)
+text, markup = bot.build_settings("addSeries")
+check("then it is there", ORDER_SERIES in [d for _, d in buttons(markup)], True)
+check("with its example", bot.get_text("SETTINGS_PLACE_EXAMPLE", "Breaking Bad (2008)") in text, True)
+check("the series orders", button_texts(bot.build_dir_order("series")[1])[:-2],
+	["✅ Breaking Bad (2008)", "Breaking Bad (2008)/Season 1", bot.get_text("BUTTON_DIR_ORDER_CUSTOM")])
+press(bot.build_call("dirTplSet", "series", 1))
+check("a folder per season is one press away", bot.new_series_folder("The.Bear.S03E01.1080p"), "/ssd/SERIES/The Bear/Season 3")
+check("and a valid template", bot.dir_template_problem(bot.dir_template("series"), "series"), None)
+check("its example is code: nothing after a slash is a command", "<code>Breaking Bad (2008)/Season 1</code>" in last()[1], True)
+bot_settings.set("new_series_template", "{titulo}[ ({año})]/Season {temporada}")
+check("typed by hand it is the same order", bot.dir_template_preset("series"), 1)
 typed("{titulo}/Temporada {temporada}", bot.build_call("dirTplEdit", "series"))
 check("a season folder is saved", bot_settings.get("new_series_template"), "{titulo}/Temporada {temporada}")
 check("told with its example", last()[1].startswith(bot.get_text("DIR_TPL_SAVED", "{titulo}/Temporada {temporada}",
@@ -2016,23 +2052,17 @@ check("one the series would not be found in is refused", last()[1].startswith(bo
 check("and not saved", bot_settings.get("new_series_template"), "{titulo}/Temporada {temporada}")
 
 fresh()
-text, markup = bot.build_settings_add()
-calls = [d for _, d in buttons(markup)]
-check("when the bot asks, both folders are on the add screen too", (bot.build_call("newSerMenu", 0) in calls, bot.build_call("movDirMenu", 0) in calls), (True, True))
-check("told as unset, since nothing stays anywhere when asked", (bot.get_text("SETTINGS_NEW_SERIES_DIR", bot.get_text("FOLDER_NOT_SET")) in text,
-	bot.get_text("SETTINGS_MOVIE_DIR", bot.get_text("FOLDER_NOT_SET")) in text), (True, True))
-check("with the line that tells what they are for", bot.get_text("SETTINGS_ASKING_TEMPLATES_HELP") in text, True)
-check("and no template before there is a folder", [d for d in calls if d.startswith("dirTpl")], [])
+text, markup = bot.build_settings("add")
+check("when the bot asks, both folders are told as unset", (bot.get_text("PLACE_SERIES", bot.get_text("FOLDER_NOT_SET")) in text,
+	bot.get_text("PLACE_MOVIES", bot.get_text("FOLDER_NOT_SET")) in text), (True, True))
+for name, menu in (("addSeries", bot.build_call("newSerMenu", 0)), ("addMovies", bot.build_call("movDirMenu", 0))):
+	check(f"{name} has just the folder", [d for _, d in buttons(bot.build_settings(name)[1])][:-2], [menu])
 press(bot.build_call("movDirSet", bot.get_dir_id("/media/PELIS")))
 press(bot.build_call("newSerSet", bot.get_dir_id("/ssd/SERIES")))
-text, markup = bot.build_settings_add()
-check("once set, each one shows its template", [d for _, d in buttons(markup) if d.startswith("dirTpl")],
-	[bot.build_call("dirTplEdit", "series"), bot.build_call("dirTplEdit", "movie")])
-check("and where it is", (bot.get_text("SETTINGS_MOVIE_DIR", bot.get_text("MOVIE_DIR_SET", "/media/PELIS")) in text,
-	bot.get_text("SETTINGS_DIR_TEMPLATE", "{year}", "/media/PELIS/2026") in text), (True, True))
-typed("{titulo} ({año})", bot.build_call("dirTplEdit", "movie"))
-check("a template typed there goes back to that screen", (bot_settings.get("movie_dir_template"),
-	bot.get_text("SETTINGS_ASKING_TEMPLATES_HELP") in last()[1]), ("{titulo} ({año})", True))
+for name, order in (("addSeries", ORDER_SERIES), ("addMovies", ORDER_MOVIES)):
+	check(f"once set, {name} has its order", [d for _, d in buttons(bot.build_settings(name)[1])][1:-2], [order])
+check("the series screen tells what happens when asked", bot.get_text("PLACE_SERIES_KNOWN_ASK") in bot.build_settings("addSeries")[0], True)
+press(bot.build_call("dirTplSet", "movie", 1))
 pending_id = bot.new_pending_torrent(MATRIX, magnet="magnet:?xt=urn:btih:abc")
 bot.ask_download_dir(1, pending_id, MATRIX)
 check("and is the one offered first", button_texts(last()[2])[0], "✨ /media/PELIS/The Matrix (1999)")
@@ -2040,15 +2070,21 @@ check("and is the one offered first", button_texts(last()[2])[0], "✨ /media/PE
 # --- Locales -----------------------------------------------------------------
 import json
 locales = {lang: json.load(open(os.path.join(REPO, "locale", f"{lang}.json"), encoding="utf-8")) for lang in ("es", "en")}
-for name in ("SERIES_DIR_HINT", "SERIES_SUGGEST_ONE", "SERIES_SUGGEST_MANY", "SERIES_PLACED", "SERIES_MOVING", "SERIES_MOVED",
-			"SERIES_EXPIRED", "BUTTON_SERIES_MOVE", "BUTTON_SERIES_UNDO", "BUTTON_SERIES_KEEP", "SETTINGS_AUTO_MOVE_SERIES",
-			"SETTINGS_AUTO_MOVE_SERIES_ON", "BUTTON_SETTING_AUTO_MOVE_SERIES", "BUTTON_SETTING_AUTO_MOVE_SERIES_EXTERNAL",
-			"MOVIE_PLACED", "MOVIE_DIR_FAILED", "TEMPLATE_DIR_HINT", "SETTINGS_MOVIE_DIR", "SETTINGS_DIR_TEMPLATE",
-			"BUTTON_SETTING_MOVIE_DIR", "BUTTON_DIR_TPL_EDIT_SERIES", "BUTTON_DIR_TPL_EDIT_MOVIE", "BUTTON_DIR_TPL_RESET_SERIES", "BUTTON_DIR_TPL_RESET_MOVIE",
-			"MOVIE_DIR_ASK", "MOVIE_DIR_CURRENT", "MOVIE_DIR_NONE", "MOVIE_DIR_SET", "BUTTON_MOVIE_DIR_NONE", "DIR_TPL_ASK_SERIES",
-			"DIR_TPL_ASK_MOVIE", "DIR_TPL_FIELDS_HELP_SERIES", "DIR_TPL_FIELDS_HELP_MOVIE", "DIR_TPL_SAVED", "DIR_TPL_ERROR_INVALID_CHAR",
-			"DIR_TPL_ERROR_EMPTY_FOLDER", "DIR_TPL_ERROR_FIELDS_SERIES", "DIR_TPL_ERROR_FIELDS_MOVIE", "DIR_TPL_ERROR_SERIES",
-			"SETTINGS_ASKING_TEMPLATES_HELP", "FOLDER_NOT_SET"):
+for name in ("SERIES_DIR_HINT", "SERIES_SUGGEST_ONE", "SERIES_SUGGEST_MANY", "SERIES_PLACED", "SERIES_MOVING",
+			"SERIES_MOVED", "SERIES_EXPIRED", "BUTTON_SERIES_MOVE", "BUTTON_SERIES_UNDO", "BUTTON_SERIES_KEEP",
+			"BUTTON_SETTING_AUTO_MOVE_SERIES", "BUTTON_SETTING_AUTO_MOVE_SERIES_EXTERNAL", "MOVIE_PLACED", "MOVIE_DIR_FAILED", "TEMPLATE_DIR_HINT",
+			"MOVIE_DIR_ASK", "MOVIE_DIR_CURRENT", "MOVIE_DIR_NONE", "MOVIE_DIR_SET", "BUTTON_MOVIE_DIR_NONE",
+			"DIR_TPL_ASK_SERIES", "DIR_TPL_ASK_MOVIE", "DIR_TPL_FIELDS_HELP_SERIES", "DIR_TPL_FIELDS_HELP_MOVIE", "DIR_TPL_SAVED",
+			"DIR_TPL_ERROR_INVALID_CHAR", "DIR_TPL_ERROR_EMPTY_FOLDER", "DIR_TPL_ERROR_FIELDS_SERIES", "DIR_TPL_ERROR_FIELDS_MOVIE", "DIR_TPL_ERROR_SERIES",
+			"FOLDER_NOT_SET", "SETTINGS_ADD_AUTO", "SETTINGS_ADD_CATEGORY", "BUTTON_ADD_MODE_AUTO", "BUTTON_ADD_MODE_ASK",
+			"PLACE_SERIES", "PLACE_MOVIES", "PLACE_REST", "PLACE_WITH_THE_REST", "PLACE_WITH_ITS_EPISODES",
+			"BUTTON_PLACE_SERIES", "BUTTON_PLACE_MOVIES", "BUTTON_PLACE_REST", "PLACE_SERIES_TITLE", "PLACE_MOVIES_TITLE",
+			"PLACE_REST_TITLE", "SETTINGS_PLACE_DIR", "SETTINGS_PLACE_ORDER", "SETTINGS_PLACE_EXAMPLE", "BUTTON_PLACE_DIR",
+			"BUTTON_PLACE_ORDER", "PLACE_SERIES_OFF", "PLACE_SERIES_KNOWN_AUTO", "PLACE_SERIES_KNOWN_ASK", "PLACE_SERIES_NEW_UNSET",
+			"PLACE_MOVIES_UNSET", "PLACE_REST_CATEGORY_HELP", "DIR_ORDER_TITLE_SERIES", "DIR_ORDER_TITLE_MOVIE", "DIR_ORDER_SERIES_0",
+			"DIR_ORDER_SERIES_1", "DIR_ORDER_MOVIE_0", "DIR_ORDER_MOVIE_1", "DIR_ORDER_MOVIE_2", "DIR_ORDER_CUSTOM",
+			"DIR_ORDER_SERIES_NOTE", "BUTTON_DIR_ORDER_CUSTOM", "DIR_TPL_CURRENT", "DIR_FIELD_TITLE", "DIR_FIELD_YEAR",
+			"DIR_FIELD_SEASON"):
 	for lang, texts in locales.items():
 		check(f"{name} is in {lang}", name in texts, True)
 for lang, texts in locales.items():
