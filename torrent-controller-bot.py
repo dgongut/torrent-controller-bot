@@ -2643,19 +2643,37 @@ def get_known_dirs():
 	return dirs
 
 
-def build_dir_markup(dir_call, write_call, cancel_call, page_parts=None, page=0, suggested=()):
+def mark_button(markup, call):
+	"""Marks the button of markup that does call as the option in use"""
+	for row in markup.keyboard:
+		for button in row:
+			if button.callback_data == call:
+				button.text = f"✅ {button.text}"
+
+
+def build_dir_markup(dir_call, write_call, cancel_call, page_parts=None, page=0, suggested=(), current=None):
 	"""Keyboard with one button per known dir (paginated) + write path + cancel.
 	dir_call receives the dir_id and must return the callback_data.
 	page_parts is the callback prefix that receives the page as last arg.
 	suggested are the folders of the series (see series_dirs): they go first,
-	so they are on the first page whatever the number of favorites"""
+	so they are on the first page whatever the number of favorites.
+	current is the folder in use, marked, and listed even when nothing is in it"""
 	markup = InlineKeyboardMarkup(row_width=1)
 	dirs = list(suggested) + [d for d in get_known_dirs() if d not in suggested]
+	if current:
+		# As it is written when it is there, so only one gets the mark
+		if current not in dirs:
+			same = next((d for d in dirs if same_dir(d, current)), None)
+			if same is None:
+				dirs.append(current)
+			current = same or current
 	pages = max(1, math.ceil(len(dirs) / MAX_DIR_BUTTONS))
 	page = max(0, min(int(page), pages - 1))
 	start = page * MAX_DIR_BUTTONS
 	for directory in dirs[start:start + MAX_DIR_BUTTONS]:
 		icon = "✨" if directory in suggested else "📂"
+		if current and directory == current:
+			icon = f"✅ {icon}"
 		markup.add(InlineKeyboardButton(f"{icon} {truncate_dir(directory)}", callback_data=dir_call(get_dir_id(directory))))
 	if pages > 1 and page_parts:
 		markup.row(*pagination_row(page, pages, *page_parts))
@@ -3696,8 +3714,8 @@ def add_folder_rows(lines, markup, kind, directory, menu_call):
 	"""The folder of kind and, once there is one, how it is sorted inside,
 	with an example. The example is code, or Telegram makes a command of
 	what follows a slash"""
-	lines.append(get_text("SETTINGS_PLACE_DIR", folder_or_unset(directory)))
-	markup.add(InlineKeyboardButton(get_text("BUTTON_PLACE_DIR"), callback_data=menu_call))
+	lines.append(get_text("SETTINGS_PLACE_BASE", folder_or_unset(directory)))
+	markup.add(InlineKeyboardButton(get_text("BUTTON_PLACE_BASE"), callback_data=menu_call))
 	if directory:
 		preset = dir_template_preset(kind)
 		order = (f"<code>{html.escape(localized_template(dir_template(kind)))}</code>" if preset is None
@@ -3755,8 +3773,9 @@ def build_dir_order(kind):
 	markup = InlineKeyboardMarkup(row_width=1)
 	for index, template in enumerate(DIR_TEMPLATE_PRESETS[kind]):
 		example = "/".join(dir_template_example_levels(kind, template))
-		lines.append(f"• <code>{html.escape(example)}</code>: {get_text(f'DIR_ORDER_{kind.upper()}_{index}')}")
-		markup.add(InlineKeyboardButton(("✅ " if index == current else "") + example, callback_data=build_call("dirTplSet", kind, index)))
+		lines.append(get_text("DIR_ORDER_LINE", index + 1, get_text(f"DIR_ORDER_{kind.upper()}_{index}"), html.escape(example)))
+		label = get_text("BUTTON_DIR_ORDER_EXAMPLE", index + 1, example)
+		markup.add(InlineKeyboardButton(("✅ " if index == current else "") + label, callback_data=build_call("dirTplSet", kind, index)))
 	if current is None:
 		lines.append(get_text("DIR_ORDER_CUSTOM", html.escape(localized_template(dir_template(kind)))))
 	if kind == "series":
@@ -7929,8 +7948,11 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 				cancel_call=settings_call(rest_screen()),
 				page_parts=("autoDirMenu",),
 				page=dir_page,
+				current=bot_settings.get("auto_download_dir"),
 			)
 			markup.keyboard.insert(0, [InlineKeyboardButton(get_text("BUTTON_AUTO_DIR_DEFAULT"), callback_data=build_call("autoDirDefault"))])
+			if not bot_settings.get("auto_download_dir"):
+				mark_button(markup, build_call("autoDirDefault"))
 			text = f"{get_text('AUTO_DIR_ASK')}\n\n{get_text('AUTO_DIR_CURRENT', auto_dir_label())}"
 			edit_message(chat_id, message_id, text, markup)
 
@@ -7956,10 +7978,13 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 				page_parts=("newSerMenu",),
 				page=int(args[0]) if args else 0,
 				suggested=series_parent_dirs(),
+				current=bot_settings.get("new_series_dir"),
 			)
 			markup.keyboard.insert(0, [InlineKeyboardButton(get_text("BUTTON_NEW_SERIES_DIR_NONE"), callback_data=build_call("newSerNone"))])
+			if not bot_settings.get("new_series_dir"):
+				mark_button(markup, build_call("newSerNone"))
 			text = f"{get_text('NEW_SERIES_DIR_ASK')}\n\n{get_text('NEW_SERIES_DIR_CURRENT', new_series_dir_label())}"
-			if any(button.text.startswith("✨") for row in markup.keyboard for button in row):
+			if any(button.text.removeprefix("✅ ").startswith("✨") for row in markup.keyboard for button in row):
 				text += f"\n{get_text('NEW_SERIES_DIR_SUGGESTED')}"
 			edit_message(chat_id, message_id, text, markup)
 
@@ -7989,8 +8014,11 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 				cancel_call=settings_call("addMovies"),
 				page_parts=("movDirMenu",),
 				page=int(args[0]) if args else 0,
+				current=bot_settings.get("movie_dir"),
 			)
 			markup.keyboard.insert(0, [InlineKeyboardButton(get_text("BUTTON_MOVIE_DIR_NONE"), callback_data=build_call("movDirNone"))])
+			if not bot_settings.get("movie_dir"):
+				mark_button(markup, build_call("movDirNone"))
 			text = f"{get_text('MOVIE_DIR_ASK')}\n\n{get_text('MOVIE_DIR_CURRENT', movie_dir_label())}"
 			edit_message(chat_id, message_id, text, markup)
 
@@ -8049,6 +8077,7 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 				page=int(args[0]) if args else 0,
 			)
 			markup.keyboard.insert(0, [InlineKeyboardButton(get_text("BUTTON_AUTO_CATEGORY_NONE"), callback_data=build_call("autoCatSet", get_cat_id("")))])
+			mark_button(markup, build_call("autoCatSet", get_cat_id(bot_settings.get("auto_category") or "")))
 			text = f"{get_text('AUTO_CATEGORY_ASK')}\n\n{get_text('AUTO_CATEGORY_CURRENT', auto_category_label())}"
 			edit_message(chat_id, message_id, text, markup)
 

@@ -176,11 +176,11 @@ If you keep seasons in subfolders (`Mad Men/Season 01`), an episode of the next 
 
 ## Folder templates
 
-Each new series and each movie can go to a folder named the way you choose: straight away in automatic mode, or offered first when the bot asks for the folder. They are set up in `/settings` → 📂 Where it is saved. In 📺 Series and 🎬 Movies you pick the folder and, with 🗂 Change order, how it is sorted inside:
+Each new series and each movie can go to a folder named the way you choose: straight away in automatic mode, or offered first when the bot asks for the folder. They are set up in `/settings` → 📂 Where it is saved. In 📺 Series and 🎬 Movies you pick the main folder and, with 🗂 Change subfolders, the ones the bot makes inside it:
 
 - **Series**: one folder per series (the usual `{title}[ ({year})]`), or per season too: the first episode of the third season of *The Bear* goes to `/ssd/SERIES/The Bear/Season 3`, and the next season to `Season 4`, next to it. The series you already have stay in their folder.
 - **Movies**: by year, all the movies of a year together (`/media/MOVIES/1999`, the default), one folder per movie (`The Matrix (1999)`), or both. With no folder set, movies go with everything else.
-- **✏️ Custom**: if no order suits you, type your own like the rename templates, for example `{title}/Season {season}`.
+- **✏️ Custom**: if no example suits you, type your own like the rename templates, for example `{title}/Season {season}`.
 
 <!-- dockerhub:skip -->
 - The `/` separates a folder from the one inside it. The fields are `{title}`, `{year}` and, for series, `{season}` (`{season.2}` pads with zeros: `01`). Brackets work as in the rename templates.
@@ -188,7 +188,7 @@ Each new series and each movie can go to a folder named the way you choose: stra
 - When a torrent lacks a field, it stays in the last folder that can be made: a pack of several seasons goes to the folder of the series, and a series without a year with `{title} ({year})` gets the usual folder.
 - Only what the bot tells for a movie with no doubt goes to the folder for movies: with a year and a video. The files of a magnet are not known, so its name has to tell the resolution, the source or the codec. An album or a book with a year stay where they were going.
 - The message carries the ↩️ Undo button, which sends it back to the automatic folder. If the manager cannot create the folder, it is downloaded where it was going to go and the message says why.
-- When the bot asks for the folder, the one its template makes comes first, marked with ✨, unless the series already has a folder. With "Ask me", both folders and their order are on the same settings screens.
+- When the bot asks for the folder, the one its template makes comes first, marked with ✨, unless the series already has a folder. With "Ask me", both folders and their subfolders are on the same settings screens.
 <!-- /dockerhub:skip -->
 
 ## Automatic mover
