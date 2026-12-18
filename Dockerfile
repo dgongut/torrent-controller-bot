@@ -35,6 +35,7 @@ RUN apk add --no-cache python3 py3-pip tzdata curl unzip && \
     mv /tmp/torrent-controller-bot-${VERSION}/logger.py /app && \
     mv /tmp/torrent-controller-bot-${VERSION}/message_queue.py /app && \
     mv /tmp/torrent-controller-bot-${VERSION}/tracker_limits.py /app && \
+    mv /tmp/torrent-controller-bot-${VERSION}/pending_replaces.py /app && \
     mv /tmp/torrent-controller-bot-${VERSION}/auto_mover.py /app && \
     mv /tmp/torrent-controller-bot-${VERSION}/add_queue.py /app && \
     mv /tmp/torrent-controller-bot-${VERSION}/torrent_clients /app && \

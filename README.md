@@ -39,7 +39,7 @@ Lleva el control de tu gestor de torrents desde un único lugar.
 - ✅ Quitar del gestor los torrents que dejan de compartir al llegar a su límite (de ratio o de tiempo compartiendo), sin tocar los ficheros descargados, con aviso opcional (desactivado por defecto)
 - ✅ Descarga automática sin preguntar la ruta, con directorio configurable
 - ✅ Renombrado automático al añadir un torrent, opcionalmente también de las subcarpetas y archivos que contiene y de los torrents añadidos fuera del bot (activable desde los ajustes)
-- ✅ Sustituir una versión anterior: si el nombre que le toca a una descarga ya lo tiene otro torrent, al terminar te ofrece borrar el anterior (con sus datos) y quedarte con el nuevo, o lo hace sin preguntar si lo activas
+- ✅ Sustituir una versión anterior: si el nombre de una descarga ya lo tiene otro torrent, al terminar te ofrece borrar el anterior (con sus datos), o lo hace solo. También a mano desde la ficha, y esperando a que lleve unos días compartiendo
 - ✅ Carpeta de la serie: un episodio nuevo se ofrece (o va directo, si lo activas) a la carpeta donde ya tienes los anteriores, y una serie nueva puede ir a su propia carpeta
 - ✅ Mover automático: cuando la carpeta de descargas se queda sin espacio, mueve los torrents más antiguos a otra carpeta con la misma estructura (por ejemplo de un SSD a los discos)
 - ✅ Aviso si el torrent que añades puede no caber en el disco
@@ -157,7 +157,40 @@ Si descargas algo que ya tenías (una copia mejor de la misma película, por eje
 
 ❌ **No sustituir** deja los dos torrents como están y el aviso como un aviso de completado normal, sin botones.
 
-Con **«Sustituir sin preguntar si el nombre ya existe»** (dentro del renombrado automático, desactivado por defecto) lo hace solo al terminar la descarga y te cuenta lo que ha borrado. Nunca se sustituye un torrent que comparte ficheros con el nuevo, porque borrar sus datos borraría también la descarga nueva. Tampoco sustituye nada una descarga de la que has dejado archivos sin bajar, ni una con menos vídeos que el torrent anterior: no es una copia completa de lo que borraría. Y la confirmación borra exactamente lo que lista, aunque mientras tanto aparezca otro torrent con ese nombre.
+Con **«Sustituir sin preguntar si el nombre ya existe»** (en Ajustes → Sustitución, con el renombrado automático) lo hace solo al terminar la descarga y te cuenta lo que ha borrado. Nunca se sustituye un torrent que comparte ficheros con el nuevo, porque borrar sus datos borraría también la descarga nueva. Tampoco sustituye nada una descarga de la que has dejado archivos sin bajar, ni una con menos vídeos que el torrent anterior: no es una copia completa de lo que borraría. Y la confirmación borra exactamente lo que lista, aunque mientras tanto aparezca otro torrent con ese nombre.
+
+<!-- dockerhub:skip -->
+### Apagarla
+
+Si no quieres que el bot sustituya nada, apaga **«Sustitución activada»** en **Ajustes → 🔁 Sustitución**. Apagada, ni se ofrece ni se hace ninguna sustitución (tampoco sin preguntar), y el botón 🔁 **Sustituir a otro** no sale en las fichas. Lo que ya estuviera programado no se pierde ni se hace: queda en pausa, se puede anular, y sigue su curso al volver a encenderla.
+
+### Tiempo mínimo compartiendo
+
+Muchos trackers privados exigen un tiempo mínimo compartiendo. En **Ajustes → 🔁 Sustitución** puedes elegir esos días (3, 7, 14 o los que escribas; por defecto no hay mínimo). Con un mínimo, si el torrent anterior todavía no lo ha cumplido la sustitución no se hace en el momento: queda **programada**, y el bot la hace sola cuando toca y te avisa.
+
+```
+✅ Descarga completada
+🧲 Weapons (2025) 1080p NF WEB-DL DD+5.1 AV1-HDZ.mkv
+
+🔁 Sustitución programada
+🗑️ Se borrará con sus datos: Weapons (2025) - 1080p.mkv
+⏳ en 5d 0h, cuando lleve 7 días compartiendo
+```
+
+Mientras espera, la ficha de los dos torrents lo dice (`🔁 Sustituirá a: … (en 5d 0h)` en el nuevo, `🔁 Será sustituido por: …` en el anterior) y trae el botón ↩️ **Anular sustitución**. En Ajustes → Sustitución están todas las programadas juntas, con cuánto le queda a cada una y un botón para anularla.
+
+- Cuenta el tiempo que el torrent lleva **compartiendo**, el que da el gestor, no los días desde que se descargó. Si está en pausa ese tiempo no avanza, y la ficha lo avisa. qBittorrent solo actualiza ese dato cuando el torrent tiene actividad (un anuncio al tracker, un par), así que ahí la sustitución puede llegar unos minutos después de cumplirse.
+- Si el gestor ya lo ha parado al llegar a su límite de ratio o de tiempo (o, en Download Station, la tarea está finalizada), no va a compartir más y se sustituye sin esperar.
+- El mínimo es el que haya en cada momento: si lo cambias, cambia también la espera de las sustituciones ya programadas (los ajustes te dicen cuántas hay).
+- Con «Quitar del gestor al llegar a su límite» activado, un torrent que está esperando para sustituir a otro no se quita aunque llegue a su límite: se quita después de sustituirlo.
+- Si uno de los dos torrents desaparece del gestor antes de tiempo, la sustitución se anula sin borrar nada y te lo cuenta; si el que se va es el anterior, el nuevo se queda con el nombre que le tocaba si ha quedado libre.
+- Mientras el torrent nuevo esté en error o el anterior se esté verificando, la sustitución espera.
+- Las sustituciones programadas se guardan en `/config`, así que sobreviven a los reinicios del bot.
+
+### Sustituir a mano
+
+Cuando los nombres no coinciden el bot no puede saber que un torrent es la versión nueva de otro. Para esos casos, la ficha de cualquier torrent tiene el botón 🔁 **Sustituir a otro**: escribes parte del nombre del torrent antiguo, lo eliges entre los que coinciden y confirmas. El torrent antiguo se borra **con sus datos** (en el momento, o programado si hay un mínimo compartiendo que no ha cumplido) y el nuevo se queda con el nombre que tiene (salvo que el antiguo fuera justo el que ocupaba el nombre que le tocaba: entonces lo toma, y la confirmación te lo dice). También puedes marcarlo mientras el nuevo aún se está descargando: la sustitución espera a que termine. Funciona en todos los gestores, también en los que no pueden renombrar; en Download Station borrar los datos necesita el permiso de File Station, como cualquier otro borrado con datos. Nunca se sustituye un torrent que comparte datos con el nuevo.
+<!-- /dockerhub:skip -->
 
 ## Carpeta de la serie
 

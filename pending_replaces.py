@@ -1,0 +1,250 @@
+"""
+Scheduled replacements: a torrent that will take the place of others once
+they can go.
+
+Many private trackers ask for a minimum time seeding, so the torrent being
+replaced cannot always be deleted the moment the new one finishes. Instead of
+leaving the user to come back and delete it by hand on the right day, the
+replacement is written down here and the monitor does it when its time comes:
+when the new torrent has finished and every old one has seeded the minimum
+(bot_settings "replace_min_seed_days").
+
+The state is a file (CONFIG_PATH/pending_replaces.json), since the wait is of
+days and the bot restarts meanwhile:
+	{new torrent id: {
+		"old": [ids of the torrents it replaces],
+		"name": the name the new one takes afterwards, None to keep its own,
+		"new_name": its name when scheduled, to tell about it once it is gone,
+		"old_names": {id: name}, the same for the old ones,
+		"ts": when it was scheduled,
+		"added": {id: when the manager says it was added}, of every torrent
+			in it: an id is not enough to know a torrent by, the same one
+			removed and added again has it too}}
+A new torrent has one replacement at most, an old one is in one at most, and
+no torrent is on both sides: schedule() is what keeps it so.
+"""
+
+import copy
+import json
+import os
+import threading
+import time
+from config import CONFIG_PATH
+from logger import error, warning
+from torrent_clients.base import TorrentStatus
+
+STATE_FILE = os.path.join(CONFIG_PATH, "pending_replaces.json")
+DAY = 86400
+
+_lock = threading.RLock()
+_pending = None  # new torrent id -> entry
+
+
+def _number(value):
+	return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+# ---------------------------------------------------------------------------
+# THE WAIT
+# ---------------------------------------------------------------------------
+
+def seeded_seconds(torrent, scheduled_at, now):
+	"""How long the torrent has been seeding, as (seconds, counted). The
+	manager tells it; one that does not gives the time since the torrent
+	finished, and with neither it is the time since the replacement was
+	scheduled, a clock that always gets there. counted is False for those two
+	clocks, which run whether the torrent is seeding or not"""
+	if _number(torrent.seeding_time) and torrent.seeding_time >= 0:
+		return torrent.seeding_time, True
+	completed = torrent.completed_date
+	if _number(completed) and completed > 0:
+		return max(0, now - completed), False
+	return max(0, now - (scheduled_at or now)), False
+
+
+def seconds_left(torrent, min_seconds, scheduled_at, now):
+	"""Seconds of seeding the torrent still owes before it can be replaced, as
+	(seconds, counted), see seeded_seconds. A torrent that never finished owes
+	nothing: there is no copy of it being seeded. Nor does one the manager is
+	done seeding, which no wait would make seed any longer.
+	Never finished is not the same as not at 100 % now: qBittorrent and Deluge
+	give the progress of the check while a finished torrent is checked, or
+	waits to be, and that one owes what it owed"""
+	if min_seconds <= 0 or getattr(torrent, "seeding_ended", False):
+		return 0, True
+	completed = torrent.completed_date
+	finished = torrent.is_finished or (_number(completed) and completed > 0)
+	if not finished and torrent.status not in (TorrentStatus.CHECKING, TorrentStatus.QUEUED):
+		return 0, True
+	seeded, counted = seeded_seconds(torrent, scheduled_at, now)
+	return max(0, int(min_seconds - seeded)), counted
+
+
+# ---------------------------------------------------------------------------
+# STATE
+# ---------------------------------------------------------------------------
+
+def _clean(entry):
+	"""An entry as it must be, or None when the file holds something else"""
+	if not isinstance(entry, dict) or not isinstance(entry.get("old"), list):
+		return None
+	old = [str(torrent_id) for torrent_id in entry["old"] if torrent_id]
+	if not old:
+		return None
+	old_names = entry.get("old_names") if isinstance(entry.get("old_names"), dict) else {}
+	added = entry.get("added") if isinstance(entry.get("added"), dict) else {}
+	return {
+		"old": old,
+		"name": entry["name"] if isinstance(entry.get("name"), str) and entry["name"] else None,
+		"new_name": str(entry.get("new_name") or ""),
+		"old_names": {torrent_id: str(old_names.get(torrent_id) or "") for torrent_id in old},
+		"ts": entry["ts"] if _number(entry.get("ts")) else time.time(),
+		"added": {str(torrent_id): value for torrent_id, value in added.items() if _number(value) and value > 0},
+	}
+
+
+def _load():
+	global _pending
+	if _pending is not None:
+		return
+	_pending = {}
+	try:
+		with open(STATE_FILE, "r", encoding="utf-8") as file:
+			stored = json.load(file)
+		for new_id, entry in (stored.get("pending") or {}).items():
+			entry = _clean(entry)
+			if entry is not None:
+				_pending[str(new_id)] = entry
+	except FileNotFoundError:
+		pass
+	except Exception as e:
+		warning(f"Cannot read {STATE_FILE}, the scheduled replacements are lost: {e}")
+
+
+def _save():
+	try:
+		os.makedirs(CONFIG_PATH, exist_ok=True)
+		tmp_file = STATE_FILE + ".tmp"
+		with open(tmp_file, "w", encoding="utf-8") as file:
+			json.dump({"pending": _pending}, file, indent=4)
+		os.replace(tmp_file, STATE_FILE)
+	except Exception as e:
+		error(f"Cannot write {STATE_FILE}: {e}")
+
+
+def schedule(new_id, new_name, olds, name=None, added=None):
+	"""Writes down that new_id replaces olds, [(id, name)], taking name
+	afterwards (None keeps its own). added is {id: when it was added} of the
+	torrents in it. What new_id was already going to replace stays in it.
+	Returns the entry, or None when it cannot be: one of olds is already in
+	another replacement, on either side, or new_id is to be replaced itself"""
+	new_id = str(new_id)
+	olds = [(str(old_id), old_name) for old_id, old_name in olds if str(old_id) != new_id]
+	with _lock:
+		_load()
+		for other_id, other in _pending.items():
+			if new_id in other["old"]:
+				return None
+			if other_id != new_id and any(old_id in other["old"] for old_id, _ in olds):
+				return None
+		if not olds or any(old_id in _pending for old_id, _ in olds):
+			return None
+		before = _pending.get(new_id) or {"old": [], "old_names": {}, "added": {}}
+		old_names = dict(before["old_names"], **dict(olds))
+		entry = _clean({"old": before["old"] + [old_id for old_id, _ in olds if old_id not in before["old"]],
+						"name": name or before.get("name"), "new_name": new_name, "old_names": old_names,
+						"ts": before.get("ts") or time.time(), "added": dict(before["added"], **(added or {}))})
+		_pending[new_id] = entry
+		_save()
+		return copy.deepcopy(entry)
+
+
+def get(new_id):
+	"""What new_id is going to replace, or None"""
+	with _lock:
+		_load()
+		return copy.deepcopy(_pending.get(str(new_id)))
+
+
+def entries():
+	"""{new id: entry} of every scheduled replacement, as copies"""
+	with _lock:
+		_load()
+		return copy.deepcopy(_pending)
+
+
+def replaced_by(old_id):
+	"""(new id, entry) of the replacement old_id goes away with, or None"""
+	old_id = str(old_id)
+	with _lock:
+		_load()
+		for new_id, entry in _pending.items():
+			if old_id in entry["old"]:
+				return new_id, copy.deepcopy(entry)
+	return None
+
+
+def involved(torrent_id):
+	"""Whether the torrent is in a scheduled replacement, on either side"""
+	return get(torrent_id) is not None or replaced_by(torrent_id) is not None
+
+
+def cancel(new_id):
+	"""Forgets the replacement of new_id. Returns the entry it had, or None"""
+	with _lock:
+		_load()
+		entry = _pending.pop(str(new_id), None)
+		if entry is not None:
+			_save()
+		return entry
+
+
+def drop_old(new_id, old_id):
+	"""Takes old_id out of the replacement of new_id, which is forgotten when
+	it was the only one. Returns the entry as it ends up, None when forgotten"""
+	new_id, old_id = str(new_id), str(old_id)
+	with _lock:
+		_load()
+		entry = _pending.get(new_id)
+		if entry is None or old_id not in entry["old"]:
+			return copy.deepcopy(entry)
+		entry["old"].remove(old_id)
+		entry["old_names"].pop(old_id, None)
+		entry["added"].pop(old_id, None)
+		if not entry["old"]:
+			del _pending[new_id]
+			entry = None
+		_save()
+		return copy.deepcopy(entry)
+
+
+def claim(new_id, old_ids):
+	"""Takes the replacement of new_id out to do it, if it is still the one
+	of these old torrents: called off or changed since it was read, there is
+	nothing to do. Returns the entry taken, or None. Between a claim and what
+	follows nobody else can call it off, so it is never both called off on a
+	screen and done"""
+	with _lock:
+		_load()
+		entry = _pending.get(str(new_id))
+		if entry is None or entry["old"] != [str(old_id) for old_id in old_ids]:
+			return None
+		del _pending[str(new_id)]
+		_save()
+		return entry
+
+
+def restore(new_id, entry):
+	"""Puts back a claimed replacement that could not be done, unless another
+	one took its place meanwhile"""
+	with _lock:
+		_load()
+		if str(new_id) not in _pending and not any(involved(torrent_id) for torrent_id in [new_id] + entry["old"]):
+			_pending[str(new_id)] = entry
+			_save()
+
+
+def reset_for_tests():
+	global _pending
+	with _lock:
+		_pending = None

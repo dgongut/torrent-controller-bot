@@ -29,6 +29,7 @@ import auto_mover
 from add_queue import AddQueue, MAX_AGE as ADD_QUEUE_MAX_AGE
 import bot_settings
 import config as _config_module
+import pending_replaces
 import telemetry
 import tracker_limits
 
@@ -1277,6 +1278,9 @@ def build_detail(torrent_id, filter_key, page, refreshing=False):
 		lines.append(added_text)
 	if torrent.error_message:
 		lines.append(f"{get_text('INFO_ERROR')}: <code>{html.escape(torrent.error_message)}</code>")
+	pending_line = pending_detail_line(torrent)
+	if pending_line:
+		lines.append(pending_line)
 	show_files = has_browsable_files(torrent)
 	if show_files:
 		lines.append("")
@@ -1327,7 +1331,14 @@ def build_detail(torrent_id, filter_key, page, refreshing=False):
 		folders = torrent_folders(torrent)
 		root_ref = folder_ref(folders, folders.index(torrent_root(torrent)))
 		markup.row(InlineKeyboardButton(get_text("BUTTON_FILES"), callback_data=build_call("files", files_ctx, root_ref, 0)))
-	markup.row(InlineKeyboardButton(get_text("BUTTON_DELETE"), callback_data=build_call("delete", torrent.id, filter_key, page)))
+	# Replacing another torrent with this one, or forgetting the replacement it is in
+	replace_ctx = new_nav_context(torrent.id, filter_key, page)
+	last_row = [InlineKeyboardButton(get_text("BUTTON_DELETE"), callback_data=build_call("delete", torrent.id, filter_key, page))]
+	if pending_line:
+		last_row.insert(0, InlineKeyboardButton(get_text("BUTTON_REPLACE_CANCEL"), callback_data=build_call("rpCancel", replace_ctx)))
+	elif replace_enabled():
+		last_row.insert(0, InlineKeyboardButton(get_text("BUTTON_REPLACE_OTHER"), callback_data=build_call("rpAsk", replace_ctx)))
+	markup.row(*last_row)
 	markup.row(*live_buttons(refreshing, build_call("info", torrent.id, filter_key, page),
 		InlineKeyboardButton(get_text("BUTTON_BACK"), callback_data=build_call("list", filter_key, page)),
 		InlineKeyboardButton(get_text("BUTTON_CLOSE"), callback_data=build_call("cerrar")),
@@ -3290,7 +3301,7 @@ SETTING_SCREENS = {
 	"low_space_warning": "notify", "notify_ratio_reached": "notify",
 	"auto_download": "add", "auto_move_series": "add", "auto_move_series_external": "add",
 	"auto_rename": "rename", "auto_rename_files": "rename", "auto_rename_external": "rename",
-	"auto_replace": "rename", "auto_remove_ratio": "limits", "notify_auto_removed": "notify",
+	"auto_replace": "replace", "replace_enabled": "replace", "auto_remove_ratio": "limits", "notify_auto_removed": "notify",
 	"auto_mover": "mover",
 }
 
@@ -3361,6 +3372,7 @@ def build_settings_main():
 	row(get_text("SETTINGS_ROW_ADD", get_text(add_mode)), settings_call("add"))
 	if client.supports_rename:
 		row(get_text("SETTINGS_ROW_RENAME", on_off(auto_rename_enabled())), settings_call("rename"))
+	row(get_text("SETTINGS_ROW_REPLACE", replace_row_label()), settings_call("replace"))
 	row(get_text("SETTINGS_ROW_FAV_DIRS", len(bot_settings.get("favorite_dirs") or [])), build_call("favDirsMenu"))
 	row(get_text("SETTINGS_ROW_MOVER", on_off(auto_mover_enabled())), settings_call("mover"))
 	row(get_text("SETTINGS_ROW_TELEMETRY", on_off(telemetry_on())), build_call("telemetryMenu"))
@@ -3473,10 +3485,108 @@ def build_settings_rename():
 	if bot_settings.get("auto_rename"):
 		markup.add(toggle_button("auto_rename_files", "BUTTON_SETTING_AUTO_RENAME_FILES", prefix="↳ "))
 		markup.add(toggle_button("auto_rename_external", "BUTTON_SETTING_AUTO_RENAME_EXTERNAL", prefix="↳ "))
-		markup.add(toggle_button("auto_replace", "BUTTON_SETTING_AUTO_REPLACE", prefix="↳ "))
-		lines.append(get_text("SETTINGS_AUTO_REPLACE", get_text("REPLACE_MODE_AUTO" if bot_settings.get("auto_replace") else "REPLACE_MODE_ASK")))
+	# What happens when the name is already taken is a setting of the replacement
+	lines += [get_text("SETTINGS_AUTO_REPLACE", replace_mode_label()), get_text("SETTINGS_RENAME_REPLACE_WHERE")]
 	markup.add(InlineKeyboardButton(get_text("BUTTON_SETTING_TEMPLATES"), callback_data=build_call("tplMenu")))
 	return "\n".join(lines), settings_nav(markup)
+
+
+# The replacement: everything about one torrent taking the place of another is
+# on one screen, whatever part of the bot it belongs to. When it is done
+# without asking (which goes with the automatic rename), how long the old one
+# has to have seeded first, and the ones that are waiting for that
+REPLACE_MIN_PRESETS = (3, 7, 14)  # Days offered with a button: what most private trackers ask for
+SCHEDULED_LISTED = 8  # Scheduled replacements listed, each with its button
+
+
+def replace_mode_label():
+	"""What happens when a download finishes and its name is taken, in words.
+	The offer travels in the completion notice: with it off, and nothing
+	automatic, nothing happens"""
+	if not replace_enabled():
+		return get_text("REPLACE_MODE_OFF")
+	if auto_replace_enabled():
+		return get_text("REPLACE_MODE_AUTO")
+	return get_text("REPLACE_MODE_ASK" if bot_settings.get("notify_completed") else "REPLACE_MODE_NONE")
+
+
+def replace_row_label():
+	"""How the replacement reads in one line of the main screen"""
+	minimum = replace_min_days()
+	if not replace_enabled():
+		label = get_text("REPLACE_ROW_OFF")
+	else:
+		label = get_text("REPLACE_ROW_AFTER", days_text(minimum)) if minimum > 0 else get_text("REPLACE_ROW_NOW")
+	scheduled = len(pending_replaces.entries())
+	return label + (get_text("REPLACE_ROW_PENDING", scheduled) if scheduled else "")
+
+
+def build_settings_replace():
+	minimum = replace_min_days()
+	scheduled = len(pending_replaces.entries())
+	lines = [get_text("SETTINGS_REPLACE_TITLE"), "",
+			get_text("SETTINGS_REPLACE_HELP") + (get_text("SETTINGS_REPLACE_HELP_NAME") if client.supports_rename else ""), ""]
+	markup = InlineKeyboardMarkup()
+	markup.row(toggle_button("replace_enabled", "BUTTON_SETTING_REPLACE_ENABLED"))
+	if not replace_enabled():
+		# Off, only the switch is left, and what was scheduled, which waits
+		lines.append(get_text("SETTINGS_REPLACE_OFF"))
+		if scheduled:
+			lines += ["", get_text("SETTINGS_REPLACE_OFF_PENDING", scheduled)]
+			markup.row(InlineKeyboardButton(get_text("BUTTON_REPLACE_SCHEDULED", scheduled), callback_data=settings_call("scheduled")))
+		return "\n".join(lines), settings_nav(markup)
+	if client.supports_rename:
+		lines.append(get_text("SETTINGS_AUTO_REPLACE", replace_mode_label()))
+		# Without asking only goes with the automatic rename, which is what leaves the name to take
+		if auto_rename_enabled():
+			markup.row(toggle_button("auto_replace", "BUTTON_SETTING_AUTO_REPLACE"))
+		else:
+			lines.append(get_text("SETTINGS_REPLACE_NEEDS_RENAME"))
+		lines.append("")
+	lines.append(get_text("SETTINGS_REPLACE_MIN_ON", days_text(minimum)) if minimum > 0 else get_text("SETTINGS_REPLACE_MIN_OFF"))
+
+	def option(text, days, chosen):
+		return InlineKeyboardButton(("✅ " if chosen else "") + text, callback_data=build_call("replaceMinSet", f"{days:g}"))
+
+	custom = minimum > 0 and minimum not in REPLACE_MIN_PRESETS
+	markup.row(option(get_text("BUTTON_REPLACE_MIN_NONE"), 0, minimum <= 0))
+	markup.row(*[option(days_text(days), days, minimum == days) for days in REPLACE_MIN_PRESETS])
+	markup.row(InlineKeyboardButton(("✅ " if custom else "") + get_text("BUTTON_REPLACE_MIN_CUSTOM") + (f" ({days_text(minimum)})" if custom else ""),
+									callback_data=build_call("replaceMinAsk")))
+	if scheduled:
+		lines += ["", get_text("SETTINGS_REPLACE_PENDING", scheduled)]
+		markup.row(InlineKeyboardButton(get_text("BUTTON_REPLACE_SCHEDULED", scheduled), callback_data=settings_call("scheduled")))
+	return "\n".join(lines), settings_nav(markup)
+
+
+def build_settings_scheduled():
+	"""The replacements that are waiting, each with when it will be done and a
+	button that calls it off: the only place that has them all together"""
+	pending = pending_replaces.entries()
+	help_key = "SETTINGS_SCHEDULED_EMPTY" if not pending else "SETTINGS_SCHEDULED_HELP" if replace_enabled() else "SETTINGS_SCHEDULED_HELP_OFF"
+	lines = [get_text("SETTINGS_SCHEDULED_TITLE"), "", get_text(help_key)]
+	markup = InlineKeyboardMarkup(row_width=1)
+	listed = list(pending.items())[:SCHEDULED_LISTED]
+	drop_ctx = new_action_context("s", ids=[new_id for new_id, _ in listed]) if listed else None
+	for index, (new_id, entry) in enumerate(listed):
+		name, when = entry["new_name"], None
+		try:
+			new = client.get_torrent(new_id)
+			olds = [old for old in (client.get_torrent(old_id) for old_id in entry["old"]) if old is not None]
+			if new is not None:
+				name = new.name
+				if len(olds) == len(entry["old"]):
+					when = replace_when(new, olds, entry, short=True)[0]
+		except TorrentClientError as e:
+			debug(f"Cannot tell when {entry['new_name']} replaces what it is scheduled to: {e}")
+		old_names = names_text([truncate(old_name, 60) for old_name in entry["old_names"].values()])
+		item = get_text("SCHEDULED_ITEM", index + 1, html.escape(truncate(name, 60)), old_names)
+		lines += ["", f"{item} · {when}" if when else item]
+		markup.add(InlineKeyboardButton(get_text("BUTTON_SCHEDULED_CANCEL", index + 1, truncate(name, 28)),
+										callback_data=build_call("rpDrop", drop_ctx, index)))
+	if len(pending) > len(listed):
+		lines += ["", get_text("SCHEDULED_MORE", len(pending) - len(listed))]
+	return "\n".join(lines), settings_nav(markup, back=settings_call("replace"))
 
 
 # ---------------------------------------------------------------------------
@@ -4220,6 +4330,8 @@ SETTINGS_SCREENS = {
 	"notify": build_settings_notify,
 	"add": build_settings_add,
 	"rename": build_settings_rename,
+	"replace": build_settings_replace,
+	"scheduled": build_settings_scheduled,
 	"tlimits": build_settings_tracker_limits,
 	"mover": build_settings_mover,
 }
@@ -4682,24 +4794,66 @@ def auto_rename_lines(torrent):
 # what happens when a better copy of something you already have arrives. Once
 # it finishes, the old one can go (with its data) and the new one take its name
 
+def replace_enabled():
+	"""The switch of the whole thing: off, no torrent replaces another. It is
+	neither offered nor done, by name or by hand, and what was scheduled waits"""
+	return bool(bot_settings.get("replace_enabled"))
+
+
 def auto_replace_enabled():
-	return auto_rename_enabled() and bool(bot_settings.get("auto_replace"))
+	return replace_enabled() and auto_rename_enabled() and bool(bot_settings.get("auto_replace"))
 
 
 def replace_hint():
 	"""What will happen to a torrent whose rename was skipped for a duplicate,
 	or None when nothing will: the offer travels in the completion notice"""
+	if not replace_enabled():
+		return None
 	if auto_replace_enabled():
-		return get_text("REPLACE_HINT_AUTO")
+		minimum = replace_min_days()
+		return get_text("REPLACE_HINT_AUTO_MIN", days_text(minimum)) if minimum > 0 else get_text("REPLACE_HINT_AUTO")
 	if bot_settings.get("notify_completed"):
 		return get_text("REPLACE_HINT_ASK")
 	return None
 
 
+def torrent_data_root(torrent):
+	"""The folder (or the file) that is the whole of the torrent for a manager
+	that lists its files without naming it: Download Station, where it has the
+	title of the task and is what deleting the data removes, all of it. None
+	for the other managers, whose file list has every path whole"""
+	if not getattr(client, "files_under_title", False):
+		return None
+	base = (torrent.download_dir or "").rstrip("/\\")
+	return f"{base}/{(torrent.name or '').strip('/')}"
+
+
 def torrent_paths(torrent):
 	"""Where the files of the torrent are on disk"""
 	base = (torrent.download_dir or "").rstrip("/\\")
-	return {f"{base}/{path}" for path, _, _ in torrent.files}
+	root = torrent_data_root(torrent)
+	if root is None:
+		return {f"{base}/{path}" for path, _, _ in torrent.files}
+	# A single file listed under the very title is a torrent of that one file
+	return {root if path.strip("/") == (torrent.name or "").strip("/") else f"{root}/{path.strip('/')}" for path, _, _ in torrent.files}
+
+
+def share_data(torrent, other):
+	"""Whether deleting the data of one of them would delete data of the
+	other: a file of both, or one inside what the manager deletes whole"""
+	if torrent_paths(torrent) & torrent_paths(other):
+		return True
+	root, other_root = torrent_data_root(torrent), torrent_data_root(other)
+	if root is None or other_root is None:
+		return False
+	return root == other_root or root.startswith(other_root + "/") or other_root.startswith(root + "/")
+
+
+def files_unknown(torrent):
+	"""Whether the manager is not telling the files of a torrent that has
+	them: what it shares with another cannot be told then. One with no size
+	(a magnet without its metadata) has nothing on disk to share"""
+	return not torrent.files and (torrent.total_size or 0) > 0
 
 
 def replace_targets(torrent):
@@ -4729,11 +4883,12 @@ def replace_targets(torrent):
 	# with a few episodes of a pack, it would delete the complete one before it
 	if any(priority == FILE_SKIP for priority in torrent.file_priorities.values()):
 		return None, []
-	own = torrent_paths(torrent)
 	videos = video_count(torrent)
 	# Nor does it replace one with more videos than it brings, whatever the
 	# names say: that is another release that only looks the same to the parser
-	previous = [t for t in holders if t is not None and t.files and not torrent_paths(t) & own and video_count(t) <= videos]
+	# And one already going away with another torrent is not offered twice
+	previous = [t for t in holders if t is not None and t.files and not share_data(t, torrent) and video_count(t) <= videos
+				and not pending_replaces.involved(t.id)]
 	return (suggested, previous) if previous else (None, [])
 
 
@@ -4757,32 +4912,34 @@ def wait_until_removed(torrent_ids):
 		time.sleep(REPLACE_WAIT_DELAY)
 
 
-def replace_previous(torrent_id, only=None):
-	"""Deletes, with their data, the torrents that have the name torrent_id
-	should take, and renames it to that name (its subfolders and files too
-	when the automatic rename includes them). The manager deletes in the
+def replace_torrents(torrent, previous, suggested):
+	"""Deletes previous, with their data, and then gives torrent the name
+	suggested (its subfolders and files too when the automatic rename includes
+	them); None leaves it with the name it has. The manager deletes in the
 	background and the old files can still be on disk when the rename runs,
-	so the rename is retried for a while. only, when given, are the ids a
-	confirmation listed: nothing else is deleted, whatever has turned up since.
-	Returns the text telling what was done"""
+	so the rename is retried for a while.
+	Returns (done, text): whether the torrents were deleted (None when they
+	never will be, the manager refuses for good), and what to tell"""
+	torrent_id = torrent.id
+	# The name is the one the new torrent takes, so where and how big tell the
+	# old one apart. One with a name of its own is told by it
+	if len(previous) > 1:
+		removed = get_text("REPLACED_OLD_MANY", len(previous))
+	elif suggested and name_key(previous[0].name) == name_key(suggested):
+		removed = get_text("REPLACED_OLD_ONE", sizeof_fmt(previous[0].total_size), html.escape(previous[0].download_dir or ""))
+	else:
+		removed = get_text("REPLACED_OLD_NAMED", html.escape(previous[0].name), sizeof_fmt(previous[0].total_size),
+						html.escape(previous[0].download_dir or ""))
 	try:
-		torrent = client.get_torrent(torrent_id)
-		suggested, previous = replace_targets(torrent) if torrent else (None, [])
-		if only is not None:
-			previous = [t for t in previous if str(t.id) in only]
-		if not previous:
-			return get_text("REPLACE_NOTHING")
-		# The name is the one the new torrent takes, so where and how big tell them apart
-		if len(previous) == 1:
-			removed = get_text("REPLACED_OLD_ONE", sizeof_fmt(previous[0].total_size), html.escape(previous[0].download_dir or ""))
-		else:
-			removed = get_text("REPLACED_OLD_MANY", len(previous))
 		client.remove_torrents([t.id for t in previous], delete_data=True)
 	except TorrentClientError as e:
 		warning(f"Cannot replace the torrents before {torrent_id}: {e}")
-		return get_text("REPLACE_FAILED", html.escape(str(e)))
+		# None: the manager will not do it however many times it is asked
+		return (None if isinstance(e, PermanentTorrentError) else False), get_text("REPLACE_FAILED", html.escape(str(e)))
 	debug(f"Replaced {', '.join(t.name for t in previous)} with {torrent.name}")
 	wait_until_removed([t.id for t in previous])
+	if not suggested:
+		return True, get_text("REPLACED_KEPT_NAME", removed)
 	lines = [get_text("REPLACED", html.escape(suggested), removed)]
 	try:
 		# The contents go first, see auto_rename_torrent_files
@@ -4800,9 +4957,508 @@ def replace_previous(torrent_id, only=None):
 			if attempt == REPLACE_WAIT_ATTEMPTS - 1:
 				warning(f"Cannot rename {torrent.name} to {suggested} after replacing: {e}")
 				lines[0] = get_text("REPLACED_NOT_RENAMED", html.escape(suggested), removed, html.escape(str(e)))
-				return "\n".join(lines)
+				return True, "\n".join(lines)
 			time.sleep(REPLACE_WAIT_DELAY)
-	return "\n".join(lines)
+	return True, "\n".join(lines)
+
+
+def replace_previous(torrent_id, only=None):
+	"""Deletes, with their data, the torrents that have the name torrent_id
+	should take, and renames it to that name, see replace_torrents. only, when
+	given, are the ids a confirmation listed: nothing else is deleted, whatever
+	has turned up since. Returns the text telling what was done"""
+	try:
+		torrent = client.get_torrent(torrent_id)
+		suggested, previous = replace_targets(torrent) if torrent else (None, [])
+	except TorrentClientError as e:
+		warning(f"Cannot replace the torrents before {torrent_id}: {e}")
+		return get_text("REPLACE_FAILED", html.escape(str(e)))
+	if only is not None:
+		previous = [t for t in previous if str(t.id) in only]
+	if not previous:
+		return get_text("REPLACE_NOTHING")
+	return replace_torrents(torrent, previous, suggested)[1]
+
+
+# ---------------------------------------------------------------------------
+# SCHEDULED REPLACEMENTS: the old torrent goes once it has seeded long enough
+# ---------------------------------------------------------------------------
+# Many private trackers ask for a minimum time seeding. With that minimum set
+# (replace_min_seed_days), a replacement whose old torrent has not seeded it
+# yet is written down (pending_replaces) instead of done, and the monitor does
+# it when its time comes. The same goes for one marked by hand from the screen
+# of a torrent that is still downloading: it waits for the download
+
+# Polls in a row a torrent of a scheduled replacement has to be missing before
+# it counts as gone: a manager that is starting lists its torrents bit by bit
+PENDING_GONE_POLLS = 10
+_pending_misses = {}  # torrent id -> polls in a row the manager did not list it
+_pending_failed = set()  # new ids whose replacement failed and was told: tried again in silence
+# The seeding time is asked torrent by torrent, never read from the list:
+# qBittorrent lists only what changed, and the time of a torrent nobody
+# downloads from stays in its list as it was. Asking costs requests, so a
+# replacement that still has to wait is not looked at again before it can be
+# due (a torrent seeds a second per second at most), nor later than this many
+# seconds, in case the manager counts some other way.
+# new id -> (when to look again, what the wait depended on)
+PENDING_RECHECK_MAX = 600
+_pending_recheck = {}
+REPLACE_MIN_DAYS_MAX = 3650  # No tracker asks for more, and a number typed with too many digits stays a number
+
+
+def days_text(days):
+	number = f"{days:g}".replace(".", ",") if LANGUAGE.lower() == "es" else f"{days:g}"
+	return get_text("MOVER_DAYS_ONE") if days == 1 else get_text("MOVER_DAYS_MANY", number)
+
+
+def replace_min_days():
+	"""Days a torrent has to have seeded before it is replaced, 0 for none"""
+	value = bot_settings.get("replace_min_seed_days")
+	if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+		return 0
+	return value
+
+
+def torrent_done(torrent):
+	return bool(torrent.is_finished) and (torrent.total_size or 0) > 0
+
+
+def data_error(torrent):
+	"""Whether the manager has a problem with the data of the torrent: it is
+	no copy to keep in place of another while that lasts"""
+	return torrent.status == TorrentStatus.ERROR and not torrent.error_is_tracker
+
+
+def replace_wait(olds, entry=None):
+	"""How long until every one of olds has seeded the minimum, as (seconds,
+	stalled): stalled when one that still owes time is not seeding, so its
+	time is not going by. entry is the scheduled replacement they are in.
+	olds have to come from get_torrent: the list of a manager carries neither
+	the limits nor, in qBittorrent, a seeding time that can be trusted"""
+	now = time.time()
+	min_seconds = replace_min_days() * pending_replaces.DAY
+	wait, stalled = 0, False
+	for old in olds:
+		# Stopped by the manager at one of its limits: it will not seed any
+		# longer, so no wait would add to what it has seeded
+		if old.status == TorrentStatus.PAUSED and old.is_finished and client.supports_ratio_limit and seeding_limit_reached(old):
+			continue
+		left, counted = pending_replaces.seconds_left(old, min_seconds, entry["ts"] if entry else now, now)
+		wait = max(wait, left)
+		if left > 0 and counted and old.status != TorrentStatus.SEEDING:
+			stalled = True
+	return wait, stalled
+
+
+def replace_when(new, olds, entry=None, short=False):
+	"""When new replaces olds, in words, and whether that is now. short leaves
+	out the reason for the wait, for the line of a torrent screen"""
+	wait, stalled = replace_wait(olds, entry)
+	if not replace_enabled():
+		return get_text("REPLACE_WHEN_PAUSED"), False
+	if data_error(new):
+		return get_text("REPLACE_WHEN_ERROR"), False
+	if not torrent_done(new):
+		if wait > 0 and not short:
+			return get_text("REPLACE_WHEN_DOWNLOADED_MIN", days_text(replace_min_days())), False
+		return get_text("REPLACE_WHEN_DOWNLOADED"), False
+	if wait <= 0:
+		return get_text("REPLACE_WHEN_NOW"), True
+	if short:
+		text = get_text("REPLACE_WHEN_IN", format_eta(wait))
+	else:
+		text = get_text("REPLACE_WHEN_IN_WHY", format_eta(wait), days_text(replace_min_days()))
+	if stalled:
+		text += get_text("REPLACE_WHEN_STALLED")
+	return text, False
+
+
+def names_text(names):
+	"""The torrents of a replacement in a line: the first one, and how many more"""
+	names = [name for name in names if name] or ["?"]
+	first = f"<b>{html.escape(names[0])}</b>"
+	return first if len(names) == 1 else get_text("REPLACE_AND_MORE", first, len(names) - 1)
+
+
+def replace_name(torrent, old_names):
+	"""The name torrent takes when it replaces torrents with these names: its
+	suggested one when one of them is what kept it from having it. None when
+	it stays as it is, which is what replacing a torrent with another name
+	does: the new one already has the name it should"""
+	if not client.supports_rename:
+		return None
+	suggested = parse_name(torrent.name)
+	if not suggested or suggested == torrent.name:
+		return None
+	return suggested if any(name_key(name) == name_key(suggested) for name in old_names) else None
+
+
+def schedule_replace(torrent, previous, suggested=None):
+	"""Writes down that torrent replaces previous when their time comes.
+	Returns the entry, None when it cannot be: one of them is already in
+	another replacement"""
+	added = {str(t.id): added_timestamp(t.added_date) for t in [torrent] + list(previous)}
+	entry = pending_replaces.schedule(torrent.id, torrent.name, [(t.id, t.name) for t in previous], name=suggested, added=added)
+	if entry is not None:
+		count_usage("replace_scheduled")
+		_pending_failed.discard(str(torrent.id))
+		_pending_recheck.pop(str(torrent.id), None)
+	return entry
+
+
+def replace_later_hint(torrent, previous, entry=None):
+	"""What goes with the telling of a replacement that waits: that it will be
+	done by itself or, while the old one is not seeding and so never gets
+	there, what gets it going"""
+	stalled = torrent_done(torrent) and not data_error(torrent) and replace_wait(previous, entry)[1]
+	return get_text("REPLACE_SCHEDULED_HINT_STALLED" if stalled else "REPLACE_SCHEDULED_HINT")
+
+
+def replace_scheduled_text(torrent, previous, entry):
+	"""Tells that a replacement is written down, and when it will be done"""
+	when, _ = replace_when(torrent, previous, entry)
+	return f"{get_text('REPLACE_SCHEDULED', names_text([t.name for t in previous]), when)}\n{replace_later_hint(torrent, previous, entry)}"
+
+
+def schedule_and_tell(torrent, previous, suggested=None):
+	"""Schedules the replacement and returns the text that tells it"""
+	entry = schedule_replace(torrent, previous, suggested)
+	if entry is None:
+		return get_text("REPLACE_PICK_BUSY", html.escape(previous[0].name))
+	return replace_scheduled_text(torrent, previous, entry)
+
+
+def changed_since(torrent, torrent_id, entry):
+	"""Whether what the manager has under an id of a scheduled replacement is
+	not the torrent it was scheduled with: removed and added again, or the id
+	now names something else (the ids of another Download Station)"""
+	if str(torrent.id) != str(torrent_id):
+		return True
+	before = entry["added"].get(str(torrent_id)) or 0
+	return before > 0 and abs(added_timestamp(torrent.added_date) - before) > ADDED_AGAIN_SECONDS
+
+
+def run_pending_replace(new_id, entry):
+	"""Does a scheduled replacement if its time has come. Returns what to tell,
+	None when there is nothing to: it is not time yet, it cannot be looked at
+	now, or it failed again. Only what it was scheduled with is deleted"""
+	torrent = client.get_torrent(new_id)
+	olds = [client.get_torrent(old_id) for old_id in entry["old"]]
+	if torrent is None or any(old is None for old in olds):
+		return None  # One of them is leaving: the monitor finds out which
+	names = names_text(list(entry["old_names"].values()))
+	if changed_since(torrent, new_id, entry):
+		pending_replaces.cancel(new_id)
+		return get_text("REPLACE_CANCELLED_NEW_GONE", html.escape(entry["new_name"]), names)
+	if any(changed_since(old, old_id, entry) for old, old_id in zip(olds, entry["old"])):
+		pending_replaces.cancel(new_id)
+		return get_text("REPLACE_CANCELLED_OLD_GONE", html.escape(entry["new_name"]), names)
+	if not torrent_done(torrent) or data_error(torrent):
+		return None
+	wait = replace_wait(olds, entry)[0]
+	if wait > 0:
+		_pending_recheck[new_id] = (time.time() + min(wait, PENDING_RECHECK_MAX), pending_wait_key(entry))
+		return None
+	if files_unknown(torrent) or any(files_unknown(old) for old in olds):
+		return None  # Whether they share data cannot be told yet
+	if any(share_data(torrent, old) for old in olds):
+		# Deleting its data would delete this download too
+		pending_replaces.cancel(new_id)
+		return get_text("REPLACE_CANCELLED_SHARED", names_text([old.name for old in olds]))
+	suggested = (entry["name"] or replace_name(torrent, [old.name for old in olds])) if client.supports_rename else None
+	if suggested == torrent.name:
+		suggested = None
+	# Taken out to do it: from here on a button that calls it off finds
+	# nothing, and one pressed before this finds nothing done
+	claimed = pending_replaces.claim(new_id, entry["old"])
+	if claimed is None:
+		return None
+	done, text = replace_torrents(torrent, olds, suggested)
+	if done:
+		_pending_failed.discard(new_id)
+		count_usage("replace_scheduled_done")
+		remove_new_at_limit(new_id)
+		return text
+	if done is None:
+		_pending_failed.discard(new_id)
+		return f"{text}\n{get_text('REPLACE_GAVE_UP')}"
+	pending_replaces.restore(new_id, claimed)
+	# Tried again on every poll, and told only the first time
+	if new_id in _pending_failed:
+		return None
+	_pending_failed.add(new_id)
+	return f"{text}\n{get_text('REPLACE_RETRYING')}"
+
+
+def remove_new_at_limit(new_id):
+	"""A torrent that reached its limit while it waited to replace another
+	was left in the manager for that, see handle_seeding_stopped: with the
+	automatic removal on, it goes now"""
+	if not auto_remove_ratio_enabled():
+		return
+	try:
+		torrent = client.get_torrent(new_id)
+		reached = seeding_limit_reached(torrent) if torrent is not None and torrent.status == TorrentStatus.PAUSED else None
+		if reached:
+			remove_at_limit(torrent, *reached)
+	except TorrentClientError as e:
+		warning(f"Cannot look at the limit of {new_id} after it replaced another: {e}")
+
+
+def pending_wait_key(entry):
+	"""What the wait of a scheduled replacement depends on besides the time:
+	when any of it changes, it is looked at again at once"""
+	return replace_enabled(), replace_min_days(), tuple(entry["old"])
+
+
+def pending_gone(torrent_id):
+	"""Whether a torrent of a scheduled replacement has left the manager: it
+	has to be missing from the list for PENDING_GONE_POLLS polls in a row, and
+	the manager has to say it does not have it"""
+	misses = _pending_misses.get(torrent_id, 0) + 1
+	_pending_misses[torrent_id] = misses
+	if misses < PENDING_GONE_POLLS:
+		return False
+	del _pending_misses[torrent_id]
+	return client.get_torrent(torrent_id) is None
+
+
+def pending_old_gone(new_id, entry):
+	"""Every torrent a replacement was going to delete has left the manager
+	some other way: nothing is deleted. The new one takes the name it was
+	waiting for, when it was, now that nobody has it"""
+	lines = [get_text("REPLACE_CANCELLED_OLD_GONE", html.escape(entry["new_name"]), names_text(list(entry["old_names"].values())))]
+	name = entry["name"]
+	if name and client.supports_rename:
+		try:
+			torrent = client.get_torrent(new_id)
+			if torrent is not None and torrent.name != name:
+				with _rename_lock:
+					if not name_already_exists(name, exclude_id=new_id):
+						# The contents go first, see auto_rename_torrent_files
+						if auto_rename_enabled() and bot_settings.get("auto_rename_files"):
+							auto_rename_torrent_files(torrent)
+						client.rename_torrent(new_id, name)
+						lines.append(get_text("REPLACE_TOOK_NAME", html.escape(name)))
+		except TorrentClientError as e:
+			warning(f"Cannot rename {entry['new_name']} to {name} once what it replaced is gone: {e}")
+	notify("\n".join(lines))
+
+
+def check_pending_replace(new_id, entry, listed):
+	"""One scheduled replacement on a poll of the monitor: done when its time
+	has come, forgotten (and told) when one of its sides has left the manager"""
+	if new_id not in listed:
+		if pending_gone(new_id):
+			pending_replaces.cancel(new_id)
+			notify(get_text("REPLACE_CANCELLED_NEW_GONE", html.escape(entry["new_name"]), names_text(list(entry["old_names"].values()))))
+		return
+	_pending_misses.pop(new_id, None)
+	unknown = False
+	for old_id in list(entry["old"]):
+		if old_id in listed:
+			_pending_misses.pop(old_id, None)
+		elif pending_gone(old_id):
+			remaining = pending_replaces.drop_old(new_id, old_id)
+			if remaining is None:
+				pending_old_gone(new_id, entry)
+				return
+			entry = remaining
+		else:
+			unknown = True
+	# Switched off, what is scheduled waits: nothing is deleted meanwhile
+	if unknown or not replace_enabled() or not torrent_done(listed[new_id]):
+		return
+	until, key = _pending_recheck.get(new_id, (0, None))
+	if time.time() < until and key == pending_wait_key(entry):
+		return
+	told = run_pending_replace(new_id, entry)
+	if told:
+		notify(f"{get_text('REPLACE_DUE', html.escape(listed[new_id].name))}\n\n{told}")
+
+
+def check_pending_replaces(torrents):
+	"""The part of the monitor that does the scheduled replacements"""
+	pending = pending_replaces.entries()
+	listed = {str(t.id): t for t in torrents}
+	for new_id, entry in pending.items():
+		try:
+			check_pending_replace(new_id, entry, listed)
+		except TorrentClientError as e:
+			debug(f"Cannot look at the scheduled replacement of {entry['new_name']} now: {e}")
+		except Exception as e:
+			warning(f"Cannot look at the scheduled replacement of {entry['new_name']}: {e}")
+	# What is no longer waited for is not counted any more
+	waited = set(pending) | {old_id for entry in pending.values() for old_id in entry["old"]}
+	for torrent_id in [key for key in _pending_misses if key not in waited]:
+		del _pending_misses[torrent_id]
+	for new_id in [key for key in _pending_recheck if key not in pending]:
+		del _pending_recheck[new_id]
+	_pending_failed.intersection_update(pending)
+
+
+def pending_sides(torrent, entry, new_id):
+	"""(new, olds) of a scheduled replacement torrent is in, asking the manager
+	for the others. new is None when it is gone, and so are left out the olds"""
+	def fetch(torrent_id):
+		return torrent if str(torrent_id) == str(torrent.id) else client.get_torrent(torrent_id)
+	return fetch(new_id), [old for old in (fetch(old_id) for old_id in entry["old"]) if old is not None]
+
+
+def pending_detail_line(torrent):
+	"""The line of the screen of a torrent that is in a scheduled replacement,
+	on either side, None when it is in none"""
+	entry = pending_replaces.get(torrent.id)
+	if entry is not None:
+		new, olds = pending_sides(torrent, entry, torrent.id)
+		names = names_text([old.name for old in olds] or list(entry["old_names"].values()))
+		if not olds:
+			return get_text("INFO_REPLACES_GONE", names)
+		return get_text("INFO_REPLACES", names, replace_when(new, olds, entry, short=True)[0])
+	found = pending_replaces.replaced_by(torrent.id)
+	if found is None:
+		return None
+	new_id, entry = found
+	new, olds = pending_sides(torrent, entry, new_id)
+	if new is None:
+		return get_text("INFO_REPLACED_BY_GONE", names_text([entry["new_name"]]))
+	return get_text("INFO_REPLACED_BY", names_text([new.name]), replace_when(new, olds, entry, short=True)[0])
+
+
+def cancel_pending_of(torrent_id):
+	"""Forgets the scheduled replacement the torrent is in: the whole of it
+	from the new one, and only its part from an old one"""
+	if pending_replaces.cancel(torrent_id) is not None:
+		return True
+	found = pending_replaces.replaced_by(torrent_id)
+	if found is None:
+		return False
+	pending_replaces.drop_old(found[0], torrent_id)
+	return True
+
+
+# Replacing by hand: from the screen of a torrent, the one it replaces is
+# looked for by name and picked. It is the way when the names are not the same
+# and the bot cannot tell that one is a newer copy of the other
+REPLACE_PICK_MAX = 8  # Torrents offered with a button for a search
+
+
+def replace_pick_ask(chat_id, user_id, message_id, torrent, filter_key, page, thread_id=None):
+	"""Asks which torrent the one on screen replaces"""
+	minimum = replace_min_days()
+	text = get_text("REPLACE_PICK_ASK", html.escape(torrent.name),
+					get_text("REPLACE_PICK_ASK_MIN", days_text(minimum)) if minimum > 0 else "")
+	ask_for_input(chat_id, user_id, "replacePick", text, thread_id=thread_id, message_id=message_id,
+				torrent_id=str(torrent.id), filter_key=filter_key, page=str(page),
+				back_call=build_call("info", torrent.id, filter_key, page))
+
+
+def build_replace_pick(torrent_id, filter_key, page, query):
+	"""The torrents a search found for the one on screen to replace"""
+	back = build_call("info", torrent_id, filter_key, page)
+	torrent = client.get_torrent(torrent_id)
+	if torrent is None:
+		return get_text("TORRENT_NOT_FOUND"), back_close_markup(build_call("list", filter_key, page))
+	found = [t for t in sort_torrents(client.get_torrents(query=query)) if str(t.id) != str(torrent.id)]
+	shown = found[:REPLACE_PICK_MAX]
+	lines = [get_text("REPLACE_PICK_TITLE", html.escape(torrent.name)), ""]
+	if not found:
+		lines.append(get_text("REPLACE_PICK_NONE", html.escape(query)))
+	else:
+		lines.append(get_text("REPLACE_PICK_RESULTS", html.escape(query)))
+		if len(found) > len(shown):
+			lines.append(get_text("REPLACE_PICK_MORE", len(found) - len(shown)))
+	markup = InlineKeyboardMarkup(row_width=1)
+	pick_ctx = new_action_context("p", torrent_id=str(torrent.id), filter_key=filter_key, page=str(page),
+								candidates=[str(t.id) for t in shown])
+	for index, candidate in enumerate(shown):
+		markup.add(InlineKeyboardButton(f"{STATUS_EMOJI.get(candidate.status, '')} {truncate(candidate.name)}",
+										callback_data=build_call("rpPick", pick_ctx, index)))
+	nav_ctx = new_nav_context(str(torrent.id), filter_key, str(page))
+	markup.add(InlineKeyboardButton(get_text("BUTTON_REPLACE_SEARCH_AGAIN"), callback_data=build_call("rpAsk", nav_ctx)))
+	markup.row(InlineKeyboardButton(get_text("BUTTON_BACK"), callback_data=back),
+			InlineKeyboardButton(get_text("BUTTON_CLOSE"), callback_data=build_call("cerrar")))
+	return "\n".join(lines), markup
+
+
+def replace_pick_problem(torrent, old):
+	"""Why torrent cannot replace old, in words, None when it can"""
+	if pending_replaces.involved(old.id):
+		return get_text("REPLACE_PICK_BUSY", html.escape(old.name))
+	if pending_replaces.replaced_by(torrent.id) is not None:
+		return get_text("REPLACE_PICK_BUSY", html.escape(torrent.name))
+	if files_unknown(torrent) or files_unknown(old):
+		# Never deleted without knowing: a file request that fails must not pass for nothing shared
+		return get_text("REPLACE_PICK_UNKNOWN")
+	if share_data(torrent, old):
+		return get_text("REPLACE_PICK_SHARED", html.escape(old.name))
+	return None
+
+
+def picked_torrents(ctx_id, index):
+	"""(context, new, old) of a button of the torrents found, with None for
+	what is no longer there: the context expires, and the torrents can leave"""
+	ctx = get_action_context(ctx_id, "p")
+	if ctx is None:
+		return None, None, None
+	try:
+		old_id = ctx["candidates"][int(index)]
+	except (ValueError, IndexError):
+		return ctx, client.get_torrent(ctx["torrent_id"]), None
+	return ctx, client.get_torrent(ctx["torrent_id"]), client.get_torrent(old_id)
+
+
+def build_replace_pick_confirm(ctx_id, index):
+	"""What picking a torrent to replace will do, before it does it"""
+	ctx, torrent, old = picked_torrents(ctx_id, index)
+	if ctx is None:
+		return get_text("REPLACE_PICK_EXPIRED"), back_close_markup()
+	back = build_call("info", ctx["torrent_id"], ctx["filter_key"], ctx["page"])
+	if torrent is None or old is None:
+		return get_text("TORRENT_NOT_FOUND"), back_close_markup(back if torrent else build_call("list", ctx["filter_key"], ctx["page"]))
+	problem = replace_pick_problem(torrent, old)
+	if problem:
+		return problem, back_close_markup(back)
+	when, now = replace_when(torrent, [old])
+	lines = [get_text("REPLACE_PICK_CONFIRM"),
+			get_text("REPLACE_ITEM", html.escape(old.name), html.escape(old.download_dir or ""), sizeof_fmt(old.total_size)),
+			get_text("REPLACE_PICK_WHEN_NOW") if now else f"{get_text('REPLACE_PICK_WHEN_LATER', when)}\n{replace_later_hint(torrent, [old])}", ""]
+	name = replace_name(torrent, [old.name])
+	if name:
+		lines.append(get_text("REPLACE_PICK_RENAMES", html.escape(torrent.name), html.escape(name)))
+	else:
+		lines.append(get_text("REPLACE_PICK_KEEPS", html.escape(torrent.name)))
+	markup = InlineKeyboardMarkup(row_width=1)
+	markup.add(InlineKeyboardButton(get_text("BUTTON_REPLACE_CONFIRM"), callback_data=build_call("rpOk", ctx_id, index)))
+	markup.add(InlineKeyboardButton(get_text("BUTTON_CANCEL"), callback_data=back))
+	return "\n".join(lines), markup
+
+
+def replace_picked(chat_id, message_id, ctx_id, index, thread_id=None):
+	"""The confirmed replacement by hand: done now when it can be, and written
+	down for the monitor when it has to wait. Either way it tells what there
+	is, with the way back to the torrent that stays"""
+	ctx, torrent, old = picked_torrents(ctx_id, index)
+	if ctx is None:
+		edit_message(chat_id, message_id, get_text("REPLACE_PICK_EXPIRED"), back_close_markup())
+		return
+	back = build_call("info", ctx["torrent_id"], ctx["filter_key"], ctx["page"])
+	if torrent is None or old is None:
+		edit_message(chat_id, message_id, get_text("TORRENT_NOT_FOUND"),
+					back_close_markup(back if torrent else build_call("list", ctx["filter_key"], ctx["page"])))
+		return
+	problem = replace_pick_problem(torrent, old)
+	if problem:
+		edit_message(chat_id, message_id, problem, back_close_markup(back))
+		return
+	count_usage("replace_by_hand")
+	if not replace_when(torrent, [old])[1]:
+		# Told as the notices tell it, with the way back to the torrent, whose screen keeps saying it
+		edit_message(chat_id, message_id, schedule_and_tell(torrent, [old]), back_close_markup(back))
+		return
+	edit_message(chat_id, message_id, get_text("REPLACING"))
+	_, text = replace_torrents(torrent, [old], replace_name(torrent, [old.name]))
+	edit_message(chat_id, message_id, text, back_close_markup(back))
 
 
 def show_replace(chat_id, message_id, torrent_id, confirm):
@@ -4822,11 +5478,34 @@ def show_replace(chat_id, message_id, torrent_id, confirm):
 	else:
 		items = "\n".join(get_text("REPLACE_ITEM", html.escape(t.name), html.escape(t.download_dir or ""), sizeof_fmt(t.total_size))
 						for t in previous)
+		text = get_text("REPLACE_CONFIRM", items, html.escape(torrent.name), html.escape(suggested))
+		if replace_wait(previous)[0] > 0:
+			# Not deleted on confirming: said before it is asked
+			text += f"\n\n{get_text('REPLACE_CONFIRM_LATER', replace_when(torrent, previous)[0])}\n{replace_later_hint(torrent, previous)}"
 		replace_ctx = new_action_context("r", torrent_id=str(torrent.id), previous=[str(t.id) for t in previous])
 		markup = InlineKeyboardMarkup(row_width=1)
 		markup.add(InlineKeyboardButton(get_text("BUTTON_REPLACE_CONFIRM"), callback_data=build_call("replaceOk", replace_ctx)))
 		markup.add(InlineKeyboardButton(get_text("BUTTON_CANCEL"), callback_data=build_call("replaceNo", torrent.id)))
-		edit_message(chat_id, message_id, get_text("REPLACE_CONFIRM", items, html.escape(torrent.name), html.escape(suggested)), markup)
+		edit_message(chat_id, message_id, text, markup)
+
+
+def replace_confirmed(torrent, only):
+	"""What pressing the confirmation of a replacement does, as the text that
+	tells it: the torrents it listed (only) are deleted now, or written down
+	for the monitor while they have not seeded the minimum"""
+	try:
+		full = client.get_torrent(torrent.id)
+		suggested, previous = replace_targets(full) if full else (None, [])
+	except TorrentClientError as e:
+		warning(f"Cannot replace the torrents before {torrent.id}: {e}")
+		return get_text("REPLACE_FAILED", html.escape(str(e)))
+	previous = [t for t in previous if str(t.id) in only]
+	if not previous:
+		return get_text("REPLACE_NOTHING")
+	# Only the seeding is waited for: the button comes with the completion notice
+	if replace_wait(previous)[0] <= 0:
+		return replace_torrents(full, previous, suggested)[1]
+	return schedule_and_tell(full, previous, suggested)
 
 
 def replace_offer(torrent, suggested):
@@ -4839,18 +5518,53 @@ def replace_offer(torrent, suggested):
 	return text, markup
 
 
+def completed_pending_text(torrent, entry):
+	"""What the completion notice of a torrent with a scheduled replacement
+	adds, as (text, done): the replacement, done right now when nothing is
+	left to wait for, or when it will be. None when there is nothing to add"""
+	try:
+		told = run_pending_replace(str(torrent.id), entry) if replace_enabled() else None
+		if told:
+			return told, True
+		olds = [old for old in (client.get_torrent(old_id) for old_id in entry["old"]) if old is not None]
+	except TorrentClientError as e:
+		debug(f"Cannot look at the scheduled replacement of {torrent.name} now: {e}")
+		return None, False
+	if not olds or pending_replaces.get(torrent.id) is None:
+		return None, False
+	return replace_scheduled_text(torrent, olds, entry), False
+
+
 def handle_completed(torrent):
 	"""Tells that a download finished and, when it can replace a torrent that
-	has the name it should have, replaces it (automatic setting) or offers to"""
+	has the name it should have, replaces it (automatic setting) or offers to.
+	With a minimum seeding time the replacement waits for it, see the
+	scheduled replacements, and one already scheduled is told with the notice"""
 	notify_on = bot_settings.get("notify_completed")
 	if notify_on:
 		count_usage("auto_notify_completed")
-	suggested, previous = replace_targets(torrent) if notify_on or auto_replace_enabled() else (None, [])
 	text = get_text("NOTIFY_COMPLETED", html.escape(torrent.name))
+	if not replace_enabled():
+		if notify_on:
+			notify(text)
+		return
+	entry = pending_replaces.get(torrent.id)
+	if entry is not None:
+		told, done = completed_pending_text(torrent, entry)
+		# Told even with the notice off when data was deleted
+		if told and (done or notify_on):
+			notify(f"{text}\n\n{told}")
+		elif notify_on:
+			notify(text)
+		return
+	suggested, previous = replace_targets(torrent) if notify_on or auto_replace_enabled() else (None, [])
 	if previous and auto_replace_enabled():
 		count_usage("auto_replace")
-		# Told even with the notice off: data was deleted
-		notify(f"{text}\n\n{replace_previous(torrent.id)}")
+		# Told even with the notice off: data was deleted, or is going to be
+		if replace_wait(previous)[0] <= 0:
+			notify(f"{text}\n\n{replace_previous(torrent.id)}")
+		else:
+			notify(f"{text}\n\n{schedule_and_tell(torrent, previous, suggested)}")
 	elif previous:
 		offer_text, markup = replace_offer(torrent, suggested)
 		notify(offer_text, reply_markup=markup)
@@ -4879,7 +5593,16 @@ def handle_seeding_stopped(torrent_id):
 	reached = seeding_limit_reached(torrent) if torrent else None
 	if reached is None:
 		return
-	if auto_remove_ratio_enabled():
+	replaced = pending_replaces.replaced_by(torrent.id)
+	if replaced is not None:
+		# It is going to be replaced, which deletes its data too: it stays in
+		# the manager for that. It will not seed any more, so its seeding is no
+		# longer waited for (see replace_wait): looked at on this same poll
+		_pending_recheck.pop(replaced[0], None)
+		return
+	# One that waits to replace another stays as well: removed, the old copy
+	# would never be deleted. It goes once it has replaced it
+	if auto_remove_ratio_enabled() and pending_replaces.get(torrent.id) is None:
 		remove_at_limit(torrent, *reached)
 		return
 	if reached[0] != "ratio" or not bot_settings.get("notify_ratio_reached"):
@@ -6063,6 +6786,22 @@ def handle_pending_input(message, pending):
 			bot_settings.set("favorite_dirs", favorites)
 		fav_text, fav_markup = build_favorite_dirs_menu()
 		send_message(chat_id, f"{get_text('SETTINGS_UPDATED')}\n\n{fav_text}", reply_markup=fav_markup, thread_id=thread_id)
+	elif action == "replaceMin":
+		# "7", "7 días", "0,5": the days, 0 for no minimum. Back on the screen
+		# either way, like the fields of the mover
+		match = re.fullmatch(r"(\d+(?:[.,]\d+)?)\s*([a-zñáí]*)", text.strip().lower())
+		if not match or match.group(2) not in MOVER_DAY_UNITS:
+			send_settings_menu(chat_id, thread_id=thread_id, prefix=get_text("MOVER_ERROR_DAYS"), screen="replace")
+			return
+		days = min(round(float(match.group(1)[:12].replace(",", ".")), 3), REPLACE_MIN_DAYS_MAX)
+		bot_settings.set("replace_min_seed_days", int(days) if days == int(days) else days)
+		send_settings_menu(chat_id, thread_id=thread_id, prefix=get_text("SETTINGS_UPDATED"), screen="replace")
+	elif action == "replacePick":
+		try:
+			screen_text, markup = build_replace_pick(pending["torrent_id"], pending["filter_key"], pending["page"], text)
+		except TorrentClientError as e:
+			screen_text, markup = client_error_text(e), back_markup
+		send_message(chat_id, screen_text, reply_markup=markup, thread_id=thread_id)
 	elif action == "moverField":
 		# Back on the rule either way: a refused answer is told on top of it,
 		# with the buttons to try again right there
@@ -6929,6 +7668,10 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 			client.remove_torrents([torrent_id], delete_data=with_data == "1")
 			edit_message(chat_id, message_id, get_text("DELETED", html.escape(name)), back_close_markup(build_call("list", filter_key, page)))
 
+		elif command in ("replace", "replaceOk", "rpAsk", "rpPick", "rpOk") and not replace_enabled():
+			# A button from when the replacement was on: it does nothing now, and says where it is switched on
+			edit_message(chat_id, message_id, get_text("REPLACE_DISABLED"), back_close_markup(settings_call("replace")))
+
 		elif command in ("replace", "replaceNo"):
 			# The button under a completion notice, and the way back to it
 			show_replace(chat_id, message_id, args[0], confirm=command == "replace")
@@ -6958,7 +7701,31 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 				return
 			completed = get_text("NOTIFY_COMPLETED", html.escape(torrent.name))
 			edit_message(chat_id, message_id, f"{completed}\n\n{get_text('REPLACING')}")
-			edit_message(chat_id, message_id, f"{completed}\n\n{replace_previous(torrent.id, only=set(ctx['previous']))}")
+			edit_message(chat_id, message_id, f"{completed}\n\n{replace_confirmed(torrent, set(ctx['previous']))}")
+
+		elif command in ("rpAsk", "rpCancel"):
+			# From the screen of a torrent: look for the one it replaces, or
+			# forget the replacement it is in
+			ctx = get_nav_context(args[0])
+			if ctx is None:
+				edit_message(chat_id, message_id, get_text("REPLACE_PICK_EXPIRED"), back_close_markup())
+				return
+			torrent_id, filter_key, page = ctx
+			torrent = client.get_torrent(torrent_id)
+			if torrent is None:
+				edit_message(chat_id, message_id, get_text("TORRENT_NOT_FOUND"), back_close_markup(build_call("list", filter_key, page)))
+			elif command == "rpCancel":
+				cancel_pending_of(torrent_id)
+				render_detail(chat_id, message_id, torrent_id, filter_key, page, thread_id=thread_id)
+			else:
+				replace_pick_ask(chat_id, user_id, message_id, torrent, filter_key, page, thread_id=thread_id)
+
+		elif command == "rpPick":
+			text, markup = build_replace_pick_confirm(args[0], args[1])
+			edit_message(chat_id, message_id, text, markup)
+
+		elif command == "rpOk":
+			replace_picked(chat_id, message_id, args[0], args[1], thread_id=thread_id)
 
 		elif command == "rename":
 			torrent_id, filter_key, page = args[0], args[1], args[2]
@@ -7683,6 +8450,34 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 			text, markup = build_settings("mover")
 			edit_message(chat_id, message_id, f"{problem or get_text('SETTINGS_UPDATED')}\n\n{text}", markup)
 
+		elif command == "replaceMinAsk":
+			scheduled = len(pending_replaces.entries())
+			prompt = get_text("REPLACE_MIN_ASK", f"\n{get_text('SETTINGS_REPLACE_PENDING', scheduled)}" if scheduled else "")
+			ask_for_input(chat_id, user_id, "replaceMin", prompt, thread_id=thread_id,
+						message_id=message_id, back_call=settings_call("replace"))
+
+		elif command == "replaceMinSet":
+			# One of the days offered with a button, 0 for no minimum
+			try:
+				days = float(args[0])
+			except (IndexError, ValueError):
+				days = None
+			if days is not None and 0 <= days <= REPLACE_MIN_DAYS_MAX:
+				bot_settings.set("replace_min_seed_days", int(days) if days == int(days) else days)
+			render_settings(chat_id, message_id, "replace")
+
+		elif command == "rpDrop":
+			# Calls off one of the scheduled replacements listed. A list that
+			# expired calls nothing off: it is shown again, as it is now
+			ctx = get_action_context(args[0], "s")
+			try:
+				new_id = ctx["ids"][int(args[1])] if ctx else None
+			except (IndexError, ValueError):
+				new_id = None
+			if new_id is not None:
+				pending_replaces.cancel(new_id)
+			render_settings(chat_id, message_id, "scheduled" if pending_replaces.entries() else "replace")
+
 		elif command in ("moverAsk", "moverType"):
 			field = args[0] if args and args[0] in MOVER_FIELDS else "source"
 			ask_for_input(chat_id, user_id, "moverField", mover_ask_text(field), thread_id=thread_id,
@@ -7914,6 +8709,8 @@ def poll_torrents(states, had_before=None):
 		del states[torrent_id]
 	if added_again:
 		tracker_limits.unmark(added_again)
+		for torrent_id in added_again:
+			cancel_pending_of(torrent_id)
 	new_ids = [str(t.id) for t in torrents if str(t.id) not in states]
 	external = set()
 	late = {}
@@ -7969,7 +8766,8 @@ def poll_torrents(states, had_before=None):
 				except Exception as e:
 					warning(f"Cannot handle the completion of {torrent.name}: {e}")
 			if (stopped_by_itself(prev, state) and client.supports_ratio_limit
-					and (bot_settings.get("notify_ratio_reached") or auto_remove_ratio_enabled())):
+					and (bot_settings.get("notify_ratio_reached") or auto_remove_ratio_enabled()
+						or pending_replaces.replaced_by(torrent_id) is not None)):
 				try:
 					handle_seeding_stopped(torrent.id)
 				except Exception as e:
@@ -7988,6 +8786,10 @@ def poll_torrents(states, had_before=None):
 			apply_pending_tracker_limits(torrents)
 		except Exception as e:
 			warning(f"Cannot apply the limits per tracker: {e}")
+	try:
+		check_pending_replaces(torrents)
+	except Exception as e:
+		warning(f"Cannot look at the scheduled replacements: {e}")
 	return states
 
 

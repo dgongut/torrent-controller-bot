@@ -1666,8 +1666,8 @@ text, calls = screen(bot.build_call("settings"))
 check("the bare settings call is the main screen", title_of(text), bot.get_text("SETTINGS_TITLE", "Fake 1.0"))
 check("the main screen has one row per section", calls[:-2], [
 	bot.build_call("settings", "limits"), bot.build_call("settings", "notify"), bot.build_call("settings", "add"),
-	bot.build_call("settings", "rename"), bot.build_call("favDirsMenu"), bot.build_call("settings", "mover"),
-	bot.build_call("telemetryMenu")])
+	bot.build_call("settings", "rename"), bot.build_call("settings", "replace"), bot.build_call("favDirsMenu"),
+	bot.build_call("settings", "mover"), bot.build_call("telemetryMenu")])
 check("and goes back to the dashboard", calls[-2:], [bot.build_call("dashboard"), bot.build_call("cerrar")])
 check("no toggle on the main screen", [c for c in calls if c.startswith("toggleSetting")], [])
 labels = button_texts(last()[2])
@@ -1676,7 +1676,8 @@ check("where the speed row tells the speed", button_texts(bot.build_settings("li
 check("the notices row counts them", labels[1], bot.get_text("SETTINGS_ROW_NOTIFY", 2, 4))
 check("the add row tells the mode", labels[2], bot.get_text("SETTINGS_ROW_ADD", bot.get_text("ADD_MODE_ASK")))
 check("the rename row tells its state", labels[3], bot.get_text("SETTINGS_ROW_RENAME", "❌"))
-check("the favorites row counts them", labels[4], bot.get_text("SETTINGS_ROW_FAV_DIRS", 0))
+check("the replacement row tells how long it waits", labels[4], bot.get_text("SETTINGS_ROW_REPLACE", bot.get_text("REPLACE_ROW_NOW")))
+check("the favorites row counts them", labels[5], bot.get_text("SETTINGS_ROW_FAV_DIRS", 0))
 check("an unknown screen is the main one", title_of(screen(bot.build_call("settings", "nope"))[0]), bot.get_text("SETTINGS_TITLE", "Fake 1.0"))
 
 titles = {"limits": "SETTINGS_LIMITS_TITLE", "speed": "SETTINGS_SPEED_TITLE", "notify": "SETTINGS_NOTIFY_TITLE", "add": "SETTINGS_ADD_TITLE", "rename": "SETTINGS_RENAME_TITLE"}

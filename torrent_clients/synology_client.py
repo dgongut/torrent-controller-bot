@@ -244,12 +244,18 @@ def _sequence(value):
 	return value if isinstance(value, list) else []
 
 
-def _status(t):
-	"""Normalized status of a raw task. Some DSM versions report it as a number"""
+def _raw_status(t):
+	"""The status of a raw task as Download Station names it. Some DSM
+	versions report it as a number"""
 	status = t.get("status")
 	if isinstance(status, int):
 		status = STATUS_CODES.get(status, "")
-	return STATUS_MAP.get(str(status or "").lower(), TorrentStatus.PAUSED)
+	return str(status or "").lower()
+
+
+def _status(t):
+	"""Normalized status of a raw task"""
+	return STATUS_MAP.get(_raw_status(t), TorrentStatus.PAUSED)
 
 
 def _num(value, default=0):
@@ -415,6 +421,7 @@ class SynologyClient(TorrentClient):
 	skipped_files_in_size = True
 	supports_alt_speed = False  # Download Station has no alternative speed mode
 	supports_rename = False  # No rename API for tasks or files
+	files_under_title = True  # See _content_root
 	supports_verify = False  # No recheck API
 	supports_ratio_limit = False  # Only a global seeding ratio in the Download Station settings
 	supports_torrent_speed_limit = False  # Only global speed limits
@@ -652,6 +659,7 @@ class SynologyClient(TorrentClient):
 			eta=eta,
 			ratio=round(uploaded / downloaded, 2) if downloaded > 0 else 0.0,
 			seeding_time=_num(detail.get("seedelapsed"), -1),
+			seeding_ended=_raw_status(t) == "finished",
 			peers=seeders + leechers,
 			seeders=seeders,
 			leechers=leechers,

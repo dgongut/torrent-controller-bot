@@ -39,7 +39,7 @@ Control your torrent client from a single place.
 - ✅ Remove from the manager the torrents that stop seeding at their limit (ratio or seeding time), leaving the downloaded files untouched, with an optional notice (off by default)
 - ✅ Automatic download without asking for the path, with a configurable directory
 - ✅ Automatic rename when adding a torrent, optionally including the subfolders and files it contains and the torrents added outside the bot (can be toggled from the settings)
-- ✅ Replace a previous copy: when the name a download should take already belongs to another torrent, on completion it offers to delete the old one (with its data) and keep the new one, or does it without asking if you turn that on
+- ✅ Replace a previous copy: when the name of a download already belongs to another torrent, on completion it offers to delete the old one (with its data), or does it on its own. Also by hand from a torrent's screen, and waiting until it has seeded for some days
 - ✅ Series folder: a new episode is offered (or sent straight, if you turn it on) to the folder where the previous ones already are, and a new series can get a folder of its own
 - ✅ Automatic mover: when the download folder runs out of space, it moves the oldest torrents to another folder with the same layout (for example from an SSD to the disks)
 - ✅ Warning if the torrent you add may not fit on the disk
@@ -146,7 +146,40 @@ When you download something you already had (a better copy of the same movie, sa
 
 ❌ **Do not replace** leaves both torrents as they are and the notice as a plain completion notice, with no buttons.
 
-With **"Replace without asking when the name exists"** (under the automatic rename, off by default) it does it on its own when the download finishes and tells you what it deleted. A torrent sharing files with the new one is never replaced, since deleting its data would delete the new download too. Nor does anything get replaced by a download with files left out, or with fewer videos than the old torrent: it is not a whole copy of what would be deleted. And the confirmation deletes exactly what it lists, even if another torrent with that name turns up meanwhile.
+With **"Replace without asking when the name exists"** (in Settings → Replacement, with the automatic rename) it does it on its own when the download finishes and tells you what it deleted. A torrent sharing files with the new one is never replaced, since deleting its data would delete the new download too. Nor does anything get replaced by a download with files left out, or with fewer videos than the old torrent: it is not a whole copy of what would be deleted. And the confirmation deletes exactly what it lists, even if another torrent with that name turns up meanwhile.
+
+<!-- dockerhub:skip -->
+### Switching it off
+
+If you do not want the bot to replace anything, switch **"Replacement on"** off in **Settings → 🔁 Replacement**. Off, no replacement is offered or done (not without asking either), and the 🔁 **Replace another** button is not on the torrent screens. What was already scheduled is neither lost nor done: it stays on hold, can be cancelled, and goes on when it is switched back on.
+
+### Minimum seeding time
+
+Many private trackers ask for a minimum seeding time. In **Settings → 🔁 Replacement** you can pick those days (3, 7, 14 or the ones you type; there is no minimum by default). With a minimum, if the previous torrent has not seeded for that long yet the replacement is not done on the spot: it is **scheduled**, and the bot does it on its own when the time comes and tells you.
+
+```
+✅ Download completed
+🧲 Weapons (2025) 1080p NF WEB-DL DD+5.1 AV1-HDZ.mkv
+
+🔁 Replacement scheduled
+🗑️ To be deleted with its data: Weapons (2025) - 1080p.mkv
+⏳ in 5d 0h, once it has been seeding for 7 days
+```
+
+While it waits, the screen of both torrents says so (`🔁 Will replace: … (in 5d 0h)` on the new one, `🔁 Will be replaced by: …` on the previous one) and has the ↩️ **Cancel replacement** button. Settings → Replacement lists every scheduled one together, with how long each has left and a button to cancel it.
+
+- What counts is the time the torrent has been **seeding**, as the manager reports it, not the days since it was downloaded. While it is paused that time does not go by, and its screen says so. qBittorrent only updates that figure when something happens to the torrent (an announce to its tracker, a peer), so there the replacement can come a few minutes after it is due.
+- If the manager has already stopped it at its ratio or time limit (or, on Download Station, the task is finished), it will not seed any longer and is replaced without waiting.
+- The minimum is the one set at each moment: changing it also changes the wait of the replacements already scheduled (the settings tell you how many there are).
+- With "Remove from the manager at its limit" on, a torrent that is waiting to replace another is not removed when it reaches its limit: it is removed after replacing it.
+- If either torrent leaves the manager before its time, the replacement is cancelled without deleting anything and you are told; when it is the previous one that leaves, the new one takes the name it was meant to have if it is now free.
+- While the new torrent is in error or the previous one is being checked, the replacement waits.
+- Scheduled replacements are stored in `/config`, so they survive restarts of the bot.
+
+### Replacing by hand
+
+When the names do not match, the bot cannot know that a torrent is a newer copy of another. For those cases the screen of any torrent has the 🔁 **Replace another** button: type part of the name of the old torrent, pick it among the matches and confirm. The old torrent is deleted **with its data** (right away, or scheduled if there is a minimum seeding time it has not reached) and the new one keeps the name it has (unless the old one was exactly what held the name it should have: then it takes it, and the confirmation says so). You can also mark it while the new one is still downloading: the replacement waits for it to finish. It works with every manager, including the ones that cannot rename; on Download Station deleting the data needs the File Station permission, like any other deletion with data. A torrent sharing data with the new one is never replaced.
+<!-- /dockerhub:skip -->
 
 ## Series folder
 

@@ -318,6 +318,15 @@ def fresh(**settings):
 	bot._bot_added_ids.clear()
 	bot._late_adds.clear()
 	bot.deferred_auto_rename = _record_deferred
+	# No scheduled replacement left from another story, nor a minimum to wait for
+	bot_settings.set("replace_enabled", True)
+	bot_settings.set("replace_min_seed_days", 0)
+	for new_id in bot.pending_replaces.entries():
+		bot.pending_replaces.cancel(new_id)
+	bot._pending_misses.clear()
+	bot._pending_failed.clear()
+	bot._pending_recheck.clear()
+	bot.PENDING_RECHECK_MAX = 0  # The stories jump days between two polls: every poll looks
 
 
 def texts():
@@ -1766,6 +1775,703 @@ text, _ = press("replaceOk", new.id)
 check("the button never replaces a torrent sharing the files", (removals(), bot.get_text("REPLACE_NOTHING") in text), ([], True))
 
 # ---------------------------------------------------------------------------
+# 10b. SCHEDULED REPLACEMENTS: the old one goes once it has seeded long enough
+# ---------------------------------------------------------------------------
+
+DAY = bot.pending_replaces.DAY
+RENDERED = []  # Torrent screens asked for: (torrent id, filter, page)
+_real_render_detail = bot.render_detail
+bot.render_detail = lambda chat_id, message_id, torrent_id, filter_key, page, thread_id=None: RENDERED.append((torrent_id, filter_key, page))
+
+
+def seeded_old(days, name=MOVIE_RENAMED, directory="/media/old", status=TorrentStatus.SEEDING):
+	"""The torrent to replace, having seeded for that many days"""
+	old = old_copy(name=name, directory=directory)
+	old.status, old.seeding_time = status, int(days * DAY)
+	return old
+
+
+def minimum(days):
+	bot_settings.set("replace_min_seed_days", days)
+
+
+def when_in(days_left, of=7):
+	return bot.get_text("REPLACE_WHEN_IN_WHY", bot.format_eta(int(days_left * DAY)), bot.days_text(of))
+
+
+def scheduled_text(names, when, stalled=False):
+	hint = bot.get_text("REPLACE_SCHEDULED_HINT_STALLED" if stalled else "REPLACE_SCHEDULED_HINT")
+	return f"{bot.get_text('REPLACE_SCHEDULED', bot.names_text(names), when)}\n{hint}"
+
+
+def due_text(name, told):
+	return f"{bot.get_text('REPLACE_DUE', bot.html.escape(name))}\n\n{told}"
+
+
+def kept_text(old):
+	return bot.get_text("REPLACED_KEPT_NAME", bot.get_text("REPLACED_OLD_NAMED", bot.html.escape(old.name), bot.sizeof_fmt(old.total_size), old.download_dir))
+
+
+def pending(torrent):
+	return bot.pending_replaces.get(torrent.id)
+
+
+# Automatic, with a minimum the old one has not seeded: written down, done when it has
+fresh(auto_rename=True, auto_replace=True)
+minimum(7)
+old = seeded_old(2)
+new = CLIENT.put(movie())
+states = finish(new, poll(None))
+check("an old one that has not seeded the minimum is not deleted", (removals(), renames()), ([], []))
+check("the completion tells when it will be", texts(), [f"{completed_text(new.name)}\n\n{scheduled_text([old.name], when_in(5))}"])
+check("and it is written down, with the name the new one takes", (pending(new)["old"], pending(new)["name"]), ([old.id], MOVIE_RENAMED))
+bot.pending_replaces.reset_for_tests()
+check("a restart of the bot does not lose it", pending(new)["old"], [old.id])
+states = poll(states)
+check("nothing happens while it waits", (len(NOTIFIED), removals()), (1, []))
+CLIENT.torrents[old.id].seeding_time = 7 * DAY - 60
+states = poll(states)
+check("not a minute before", removals(), [])
+CLIENT.torrents[old.id].seeding_time = 7 * DAY
+states = poll(states)
+check("once it has seeded the minimum it is deleted with its data", removals(), [("remove_torrents", [old.id], True)])
+check("the new one takes the name", CLIENT.torrents[new.id].name, MOVIE_RENAMED)
+check("and it is told", texts()[1:], [due_text(MOVIE_NAME, replaced_text([old], MOVIE_RENAMED))])
+check("nothing is left written down", bot.pending_replaces.entries(), {})
+states = poll(states)
+check("it is done only once", (len(NOTIFIED), len(removals())), (2, 1))
+
+# One that has already seeded it goes at once, as with no minimum
+fresh(auto_rename=True, auto_replace=True)
+minimum(7)
+old = seeded_old(9)
+new = CLIENT.put(movie())
+finish(new, poll(None))
+check("an old one that has seeded the minimum is replaced on completion", (removals(), bot.pending_replaces.entries()),
+	([("remove_torrents", [old.id], True)], {}))
+check("told as ever", texts(), [f"{completed_text(MOVIE_NAME)}\n\n{replaced_text([old], MOVIE_RENAMED)}"])
+
+# The add tells about the wait too
+fresh(auto_rename=True, auto_replace=True)
+minimum(7)
+old_copy()
+lines = bot.auto_rename_lines(CLIENT.put(movie()))
+check("the add tells that the replacement waits for the seeding", bot.get_text("REPLACE_HINT_AUTO_MIN", bot.days_text(7)) in lines, True)
+
+# The clocks: the seeding time of the manager, else since it finished, else since it was scheduled
+now = time.time()
+timed = movie(progress=100.0)
+timed.seeding_time = 3 * DAY
+check("the manager tells how long it has seeded", bot.pending_replaces.seconds_left(timed, 7 * DAY, now, now), (4 * DAY, True))
+timed.seeding_time, timed.completed_date = -1, now - 6 * DAY
+check("one that does not goes by when it finished", bot.pending_replaces.seconds_left(timed, 7 * DAY, now, now), (DAY, False))
+timed.completed_date = None
+check("and with neither, by when it was scheduled", bot.pending_replaces.seconds_left(timed, 7 * DAY, now - 2 * DAY, now), (5 * DAY, False))
+check("which always gets there", bot.pending_replaces.seconds_left(timed, 7 * DAY, now - 8 * DAY, now), (0, False))
+timed.progress = 50.0
+check("a torrent that never finished owes no seeding", bot.pending_replaces.seconds_left(timed, 7 * DAY, now, now), (0, True))
+timed.progress, timed.seeding_time, timed.seeding_ended = 100.0, 60, True
+check("nor does one the manager is done seeding", bot.pending_replaces.seconds_left(timed, 7 * DAY, now, now), (0, True))
+timed.seeding_ended = False
+check("and with no minimum nobody does", bot.pending_replaces.seconds_left(timed, 0, now, now), (0, True))
+minimum("nonsense")
+check("a minimum that is not a number is none", bot.replace_min_days(), 0)
+minimum(-3)
+check("nor is a negative one", bot.replace_min_days(), 0)
+check("one day is told as one", (bot.days_text(1), bot.days_text(7), bot.days_text(0.5)),
+	(bot.get_text("MOVER_DAYS_ONE"), bot.get_text("MOVER_DAYS_MANY", "7"), bot.get_text("MOVER_DAYS_MANY", "0,5" if bot.LANGUAGE.lower() == "es" else "0.5")))
+
+# Asked: the confirmation says it will not be now, and confirming writes it down
+fresh(auto_rename=True)
+minimum(7)
+old = seeded_old(1)
+new = CLIENT.put(movie())
+states = finish(new, poll(None))
+check("with a minimum it is offered all the same", texts(), [offer_text(new.name, MOVIE_RENAMED)])
+text, markup = press("replace", new.id)
+check("the confirmation tells it will not be deleted yet, and that it will be done by itself",
+	f"{bot.get_text('REPLACE_CONFIRM_LATER', when_in(6))}\n{bot.get_text('REPLACE_SCHEDULED_HINT')}" in text, True)
+text, markup = press_call(buttons(markup)[0])
+check("confirming deletes nothing yet", (removals(), renames()), ([], []))
+check("and tells when it will", (text, markup), (f"{completed_text(new.name)}\n\n{scheduled_text([old.name], when_in(6))}", None))
+CLIENT.torrents[old.id].seeding_time = 8 * DAY
+states = poll(states)
+check("the monitor does it when the time comes", (removals(), CLIENT.torrents[new.id].name), ([("remove_torrents", [old.id], True)], MOVIE_RENAMED))
+fresh(auto_rename=True)
+old = seeded_old(1)
+new = CLIENT.put(movie())
+text, _ = press("replace", new.id)
+check("with no minimum the confirmation says nothing of a wait", bot.get_text("REPLACE_CONFIRM_LATER", "")[:8] in text, False)
+
+# An old one that is not seeding: its time does not go by, and the screen says so
+fresh(auto_rename=True, auto_replace=True)
+minimum(7)
+old = seeded_old(2, status=TorrentStatus.PAUSED)
+new = CLIENT.put(movie())
+states = finish(new, poll(None))
+check("an old one that is not seeding is told as such",
+	texts(), [f"{completed_text(new.name)}\n\n{scheduled_text([old.name], when_in(5) + bot.get_text('REPLACE_WHEN_STALLED'), stalled=True)}"])
+line = bot.pending_detail_line(CLIENT.get_torrent(new.id))
+check("and on the screen of the new one", line,
+	bot.get_text("INFO_REPLACES", bot.names_text([old.name]), bot.get_text("REPLACE_WHEN_IN", bot.format_eta(5 * DAY)) + bot.get_text("REPLACE_WHEN_STALLED")))
+line = bot.pending_detail_line(CLIENT.get_torrent(old.id))
+check("and of the old one, which names the new one", line,
+	bot.get_text("INFO_REPLACED_BY", bot.names_text([new.name]), bot.get_text("REPLACE_WHEN_IN", bot.format_eta(5 * DAY)) + bot.get_text("REPLACE_WHEN_STALLED")))
+check("a torrent in no replacement has no such line", bot.pending_detail_line(CLIENT.put(plain())), None)
+
+# Download Station: a finished task will not seed again, so nothing is waited for
+fresh(auto_rename=True, auto_replace=True)
+minimum(7)
+old = seeded_old(0.1, status=TorrentStatus.PAUSED)
+old.seeding_ended = True
+new = CLIENT.put(movie())
+finish(new, poll(None))
+check("an old one the manager is done seeding is replaced at once", removals(), [("remove_torrents", [old.id], True)])
+
+# The old one stops at a limit of the manager: it will not seed more, so it goes now, with its data
+FakeClient.supports_ratio_limit = True
+fresh(auto_rename=True, auto_replace=True)
+minimum(7)
+bot_settings.set("auto_remove_ratio", True)
+bot_settings.set("notify_ratio_reached", False)
+old = seeded_old(1)
+old.ratio, old.ratio_limit = 0.5, 0.5
+new = CLIENT.put(movie())
+states = finish(new, poll(None))
+check("scheduled while the old one seeds", pending(new)["old"], [old.id])
+CLIENT.torrents[old.id].status = TorrentStatus.PAUSED
+states = poll(states)
+check("stopped at its limit, it is not removed keeping its files: it is replaced, data and all",
+	removals(), [("remove_torrents", [old.id], True)])
+check("told as the replacement it is", texts()[1:], [due_text(MOVIE_NAME, replaced_text([old], MOVIE_RENAMED))])
+bot_settings.set("auto_remove_ratio", False)
+bot_settings.set("notify_ratio_reached", True)
+FakeClient.supports_ratio_limit = False
+
+# The seeding time is asked torrent by torrent: the list of a manager can hold an old one (qBittorrent)
+fresh(auto_rename=True, auto_replace=True)
+minimum(7)
+old = seeded_old(1)
+new = CLIENT.put(movie())
+states = finish(new, poll(None))
+CLIENT.torrents[old.id].seeding_time = 7 * DAY
+_real_list = CLIENT.get_torrents
+
+
+def stale_list(status=None, query=None):
+	listed = _real_list(status, query)
+	for torrent in listed:
+		if torrent.id == old.id:
+			torrent.seeding_time = DAY
+	return listed
+
+
+CLIENT.get_torrents = stale_list
+states = poll(states)
+CLIENT.get_torrents = _real_list
+check("a list that still tells the old seeding time does not hold the replacement back", removals(), [("remove_torrents", [old.id], True)])
+
+# And not on every poll: a replacement that has days to wait is not asked about again until it can be due
+fresh(auto_rename=True, auto_replace=True)
+minimum(7)
+bot.PENDING_RECHECK_MAX = 600
+old = seeded_old(1)
+new = CLIENT.put(movie())
+states = finish(new, poll(None))
+states = poll(states)
+CLIENT.calls.clear()
+for _ in range(5):
+	states = poll(states)
+check("while it has days to wait the manager is not asked about it on every poll", [c for c in CLIENT.calls if c[0] == "get_torrent"], [])
+check("and it is looked at again within ten minutes at most", bot._pending_recheck[new.id][0] - time.time() <= 600, True)
+minimum(0)
+states = poll(states)
+check("a change of the minimum is seen on the next poll, without waiting", removals(), [("remove_torrents", [old.id], True)])
+fresh(auto_rename=True, auto_replace=True)
+minimum(7)
+bot.PENDING_RECHECK_MAX = 600
+old = seeded_old(7 - 30 / DAY)
+new = CLIENT.put(movie())
+states = finish(new, poll(None))
+states = poll(states)
+check("with seconds left it is looked at again as soon as it can be due", 0 < bot._pending_recheck[new.id][0] - time.time() <= 30, True)
+bot.PENDING_RECHECK_MAX = 0
+
+# The old one leaves the manager some other way: nothing to delete, and the new one takes the name
+fresh(auto_rename=True, auto_replace=True)
+minimum(7)
+old = seeded_old(1)
+new = CLIENT.put(movie())
+states = finish(new, poll(None))
+del CLIENT.torrents[old.id]
+for _ in range(bot.PENDING_GONE_POLLS - 1):
+	states = poll(states)
+check("an old one missing for a few polls is still waited for", (len(NOTIFIED), pending(new)["old"]), (1, [old.id]))
+states = poll(states)
+check("gone for good, the replacement is forgotten", bot.pending_replaces.entries(), {})
+check("nothing is deleted", removals(), [])
+check("the new one takes the name nobody has now", CLIENT.torrents[new.id].name, MOVIE_RENAMED)
+check("and it is told", texts()[1:], [bot.get_text("REPLACE_CANCELLED_OLD_GONE", bot.html.escape(MOVIE_NAME), bot.names_text([old.name]))
+	+ "\n" + bot.get_text("REPLACE_TOOK_NAME", bot.html.escape(MOVIE_RENAMED))])
+
+# One that only drops out of the list for a while (the manager is starting) loses nothing
+fresh(auto_rename=True, auto_replace=True)
+minimum(7)
+old = seeded_old(1)
+new = CLIENT.put(movie())
+states = finish(new, poll(None))
+gone = CLIENT.torrents.pop(old.id)
+for _ in range(3):
+	states = poll(states)
+CLIENT.put(gone)
+states = poll(states)
+check("an old one that comes back is still to be replaced", (pending(new)["old"], bot._pending_misses), ([old.id], {}))
+gone = CLIENT.torrents.pop(new.id)
+for _ in range(bot.PENDING_GONE_POLLS + 2):
+	states = poll(states)
+check("a new one the manager no longer has is not waited for forever", pending(new), None)
+
+# The new one leaves: the old one stays
+fresh(auto_rename=True, auto_replace=True)
+minimum(7)
+old = seeded_old(1)
+new = CLIENT.put(movie())
+states = finish(new, poll(None))
+del CLIENT.torrents[new.id]
+for _ in range(bot.PENDING_GONE_POLLS):
+	states = poll(states)
+check("with the new one gone the replacement is forgotten", bot.pending_replaces.entries(), {})
+check("the old one stays", (removals(), old.id in CLIENT.torrents), ([], True))
+check("and it is told", texts()[1:], [bot.get_text("REPLACE_CANCELLED_NEW_GONE", bot.html.escape(MOVIE_NAME), bot.names_text([old.name]))])
+CLIENT.torrents[old.id].seeding_time = 9 * DAY
+states = poll(states)
+check("nothing is deleted later either", removals(), [])
+
+# A deletion that fails is told once and tried again on every poll
+fresh(auto_rename=True, auto_replace=True)
+minimum(7)
+old = seeded_old(1)
+new = CLIENT.put(movie())
+states = finish(new, poll(None))
+CLIENT.torrents[old.id].seeding_time = 7 * DAY
+CLIENT.fail_remove = TorrentClientError("Manager busy")
+states = poll(states)
+check("a failed deletion is told, and that it will be tried again",
+	texts()[1:], [due_text(MOVIE_NAME, bot.get_text("REPLACE_FAILED", "Manager busy") + "\n" + bot.get_text("REPLACE_RETRYING"))])
+states = poll(states)
+check("tried again without telling it again", (len(NOTIFIED), len(removals()), pending(new) is not None), (2, 2, True))
+CLIENT.fail_remove = None
+states = poll(states)
+check("and done when the manager lets it", (sorted(CLIENT.torrents), CLIENT.torrents[new.id].name, bot.pending_replaces.entries()),
+	([new.id], MOVIE_RENAMED, {}))
+check("which is told", texts()[2:], [due_text(MOVIE_NAME, replaced_text([old], MOVIE_RENAMED))])
+
+# One already going away with another torrent is not offered to a third
+fresh(auto_rename=True, auto_replace=True)
+minimum(7)
+old = seeded_old(1)
+new = CLIENT.put(movie())
+states = finish(new, poll(None))
+third = CLIENT.put(movie(name="Some.Movie.2030.2160p.WEB.x265.mkv"))
+NOTIFIED.clear()
+states = finish(third, poll(states))
+check("a torrent already being replaced is not replaced twice", (texts(), list(bot.pending_replaces.entries())), ([completed_text(third.name)], [new.id]))
+
+# By hand, from the screen of a torrent: the one to replace is picked from a search
+fresh()
+old = CLIENT.put(movie(name="Old.Film.1999.720p.mkv", progress=100.0))
+old.download_dir = "/media/old"
+other = CLIENT.put(movie(name="Another.Thing.2001.mkv", progress=100.0))
+new = CLIENT.put(movie(name="Film Remastered.mkv", progress=100.0))
+text, markup = bot.build_replace_pick(new.id, "all", "0", "film")
+check("the torrents found are offered, never the torrent itself",
+	[b.text for row in markup.keyboard for b in row if b.callback_data.startswith("rpPick")],
+	[f"{bot.STATUS_EMOJI[t.status]} {bot.truncate(t.name)}" for t in (old, other)])
+check("with what was searched", bot.get_text("REPLACE_PICK_RESULTS", "film") in text and bot.html.escape(new.name) in text, True)
+check("a way to search again, back to the torrent and out",
+	[b.split("|")[0] for b in buttons(markup)[-3:]], ["rpAsk", "info", "cerrar"])
+check("every button fits in callback_data", all(len(b.encode()) <= bot.MAX_CALLBACK_DATA_BYTES for b in buttons(markup)), True)
+pick = buttons(markup)[0]
+text, markup = press_call(pick)
+check("picking one asks first, telling what is deleted and when",
+	(bot.html.escape(old.name) in text, old.download_dir in text, bot.get_text("REPLACE_PICK_WHEN_NOW") in text), (True, True, True))
+check("and that the new one keeps its name", bot.get_text("REPLACE_PICK_KEEPS", bot.html.escape(new.name)) in text, True)
+check("it confirms or goes back to the torrent", [b.split("|")[0] for b in buttons(markup)], ["rpOk", "info"])
+check("asking deletes nothing", removals(), [])
+text, markup = press_call(buttons(markup)[0])
+check("confirming deletes the one picked, with its data", removals(), [("remove_torrents", [old.id], True)])
+check("the new one keeps the name it had", (renames(), CLIENT.torrents[new.id].name), ([], "Film Remastered.mkv"))
+check("and it is told, naming what was deleted", text, kept_text(old))
+check("with the way back to the torrent", buttons(markup)[0], bot.build_call("info", new.id, "all", "0"))
+text, _ = press_call(pick)
+check("the same button afterwards finds the torrent gone", (text, len(removals())), (bot.get_text("TORRENT_NOT_FOUND"), 1))
+text, _ = press("rpPick", "p000000", 0)
+check("an expired search says so", text, bot.get_text("REPLACE_PICK_EXPIRED"))
+text, _ = press("rpOk", "p000000", 0)
+check("and its confirmation deletes nothing", (text, len(removals())), (bot.get_text("REPLACE_PICK_EXPIRED"), 1))
+text, markup = bot.build_replace_pick(new.id, "all", "0", "zzz")
+CLIENT.torrents.pop(other.id)
+text, markup = bot.build_replace_pick(new.id, "all", "0", "zzz")
+check("a search that finds nothing says so, with the way to search again",
+	(bot.get_text("REPLACE_PICK_NONE", "zzz") in text, [b.split("|")[0] for b in buttons(markup)]), (True, ["rpAsk", "info", "cerrar"]))
+for extra in range(bot.REPLACE_PICK_MAX + 3):
+	CLIENT.put(movie(name=f"Filler.{extra}.2001.mkv", progress=100.0))
+text, markup = bot.build_replace_pick(new.id, "all", "0", "filler")
+check("more than fit are not all offered, and it says how many are left out",
+	(len([b for b in buttons(markup) if b.startswith("rpPick")]), bot.get_text("REPLACE_PICK_MORE", 3) in text), (bot.REPLACE_PICK_MAX, True))
+
+# By hand, when the one picked is what kept the new one from its name: it takes it
+fresh()
+old = seeded_old(1)
+new = CLIENT.put(movie(progress=100.0))
+_, markup = bot.build_replace_pick(new.id, "all", "0", "movie")
+text, markup = press_call(buttons(markup)[0])
+check("picking the one that has its name tells the new one will take it",
+	bot.get_text("REPLACE_PICK_RENAMES", bot.html.escape(new.name), bot.html.escape(MOVIE_RENAMED)) in text, True)
+text, _ = press_call(buttons(markup)[0])
+check("and it does", (removals(), CLIENT.torrents[new.id].name, text),
+	([("remove_torrents", [old.id], True)], MOVIE_RENAMED, replaced_text([old], MOVIE_RENAMED)))
+
+# By hand with a manager that cannot rename (Download Station): it replaces all the same, nothing is renamed
+fresh(supports_rename=False)
+old = seeded_old(1)
+new = CLIENT.put(movie(progress=100.0))
+_, markup = bot.build_replace_pick(new.id, "all", "0", "movie")
+text, markup = press_call(buttons(markup)[0])
+check("a manager that cannot rename never tells of a new name", bot.get_text("REPLACE_PICK_KEEPS", bot.html.escape(new.name)) in text, True)
+text, _ = press_call(buttons(markup)[0])
+check("and replaces by hand without renaming", (removals(), renames(), text), ([("remove_torrents", [old.id], True)], [], kept_text(old)))
+fresh(supports_rename=False)
+minimum(7)
+old = seeded_old(1)
+new = CLIENT.put(movie(progress=100.0))
+states = poll(None)
+bot.schedule_replace(new, [old])
+CLIENT.torrents[old.id].seeding_time = 7 * DAY
+states = poll(states)
+check("scheduled too, it is done without renaming", (removals(), renames(), texts()),
+	([("remove_torrents", [old.id], True)], [], [due_text(new.name, kept_text(old))]))
+FakeClient.supports_rename = True
+
+# By hand while the new one is still downloading: it waits for the download
+fresh()
+old = CLIENT.put(movie(name="Old.Film.1999.720p.mkv", progress=100.0))
+new = CLIENT.put(movie(name="Film Remastered.mkv"))
+states = poll(None)
+_, markup = bot.build_replace_pick(new.id, "all", "0", "film")
+text, markup = press_call(buttons(markup)[0])
+check("a new one still downloading replaces when it finishes, and the confirmation says so",
+	bot.get_text("REPLACE_PICK_WHEN_LATER", bot.get_text("REPLACE_WHEN_DOWNLOADED")) in text, True)
+text, markup = press_call(buttons(markup)[0])
+check("confirming deletes nothing yet", (removals(), pending(new)["old"], pending(new)["name"]), ([], [old.id], None))
+check("and tells it is scheduled, with the way back to the torrent",
+	(text, buttons(markup)), (scheduled_text([old.name], bot.get_text("REPLACE_WHEN_DOWNLOADED")), [bot.build_call("info", new.id, "all", "0"), "cerrar"]))
+check("on its screen", bot.pending_detail_line(CLIENT.get_torrent(new.id)),
+	bot.get_text("INFO_REPLACES", bot.names_text([old.name]), bot.get_text("REPLACE_WHEN_DOWNLOADED")))
+check("and on the one of the old one", bot.pending_detail_line(CLIENT.get_torrent(old.id)),
+	bot.get_text("INFO_REPLACED_BY", bot.names_text([new.name]), bot.get_text("REPLACE_WHEN_DOWNLOADED")))
+states = poll(states)
+check("nothing is deleted while it downloads", removals(), [])
+states = finish(new, states)
+check("when the download finishes the old one is deleted", removals(), [("remove_torrents", [old.id], True)])
+check("told with the completion, in one notice", texts(), [f"{completed_text(new.name)}\n\n{kept_text(old)}"])
+check("and nothing is left written down", bot.pending_replaces.entries(), {})
+
+# The same with the completion notice off: told all the same, data was deleted
+fresh(notify_completed=False)
+old = CLIENT.put(movie(name="Old.Film.1999.720p.mkv", progress=100.0))
+new = CLIENT.put(movie(name="Film Remastered.mkv"))
+states = poll(None)
+bot.schedule_replace(new, [old])
+states = finish(new, states)
+check("with the completion notice off the replacement is still told", texts(), [f"{completed_text(new.name)}\n\n{kept_text(old)}"])
+fresh(notify_completed=False)
+minimum(7)
+old = seeded_old(1, name="Old.Film.1999.720p.mkv")
+new = CLIENT.put(movie(name="Film Remastered.mkv"))
+states = poll(None)
+bot.schedule_replace(new, [old])
+states = finish(new, states)
+check("but a completion that only keeps waiting is not", (NOTIFIED, removals()), ([], []))
+
+# By hand with a minimum: scheduled, with the countdown on both screens
+fresh()
+minimum(7)
+old = seeded_old(1, name="Old.Film.1999.720p.mkv")
+new = CLIENT.put(movie(name="Film Remastered.mkv", progress=100.0))
+states = poll(None)
+_, markup = bot.build_replace_pick(new.id, "all", "0", "film")
+text, markup = press_call(buttons(markup)[0])
+check("the confirmation tells how long the old one still has to seed, and that it will be done by itself",
+	f"{bot.get_text('REPLACE_PICK_WHEN_LATER', when_in(6))}\n{bot.get_text('REPLACE_SCHEDULED_HINT')}" in text, True)
+press_call(buttons(markup)[0])
+check("scheduled, nothing deleted", (removals(), pending(new)["old"]), ([], [old.id]))
+countdown = bot.get_text("REPLACE_WHEN_IN", bot.format_eta(6 * DAY))
+check("the screen of the new one counts down", bot.pending_detail_line(CLIENT.get_torrent(new.id)),
+	bot.get_text("INFO_REPLACES", bot.names_text([old.name]), countdown))
+check("and so does the one of the old one", bot.pending_detail_line(CLIENT.get_torrent(old.id)),
+	bot.get_text("INFO_REPLACED_BY", bot.names_text([new.name]), countdown))
+_, markup = bot.build_replace_pick(new.id, "all", "0", "film")
+text, markup = press_call(buttons(markup)[0])
+check("one already in a replacement cannot be picked again", (text, [b.split("|")[0] for b in buttons(markup)]),
+	(bot.get_text("REPLACE_PICK_BUSY", bot.html.escape(old.name)), ["info", "cerrar"]))
+CLIENT.torrents[old.id].seeding_time = 7 * DAY
+check("due, the screen says it is about to be done", bot.pending_detail_line(CLIENT.get_torrent(new.id)),
+	bot.get_text("INFO_REPLACES", bot.names_text([old.name]), bot.get_text("REPLACE_WHEN_NOW")))
+states = poll(states)
+check("and the monitor does it, the new one keeping its name", (removals(), renames(), texts()),
+	([("remove_torrents", [old.id], True)], [], [due_text(new.name, kept_text(old))]))
+
+# With no minimum left, what was waiting goes on the next poll
+fresh()
+minimum(7)
+old = seeded_old(1, name="Old.Film.1999.720p.mkv")
+new = CLIENT.put(movie(name="Film Remastered.mkv", progress=100.0))
+states = poll(None)
+bot.schedule_replace(new, [old])
+states = poll(states)
+check("waiting with the minimum", removals(), [])
+minimum(0)
+states = poll(states)
+check("the minimum taken away, it is done", removals(), [("remove_torrents", [old.id], True)])
+
+# Never one that shares its files: neither picked, nor when the time comes
+fresh()
+new = CLIENT.put(movie(name="Film Remastered.mkv", progress=100.0))
+twin = movie(name="Old.Film.1999.720p.mkv", progress=100.0)
+twin.files = list(new.files)
+CLIENT.put(twin)
+_, markup = bot.build_replace_pick(new.id, "all", "0", "film")
+text, markup = press_call(buttons(markup)[0])
+check("a torrent sharing the files cannot be picked", (text, [b.split("|")[0] for b in buttons(markup)]),
+	(bot.get_text("REPLACE_PICK_SHARED", bot.html.escape(twin.name)), ["info", "cerrar"]))
+fresh()
+new = CLIENT.put(movie(name="Film Remastered.mkv"))
+twin = CLIENT.put(movie(name="Old.Film.1999.720p.mkv", progress=100.0))
+states = poll(None)
+bot.schedule_replace(new, [twin])
+CLIENT.torrents[twin.id].files = list(new.files)
+states = finish(new, states)
+check("one that turns out to share the files is never deleted", (removals(), bot.pending_replaces.entries()), ([], {}))
+check("and the replacement is told as called off",
+	texts(), [f"{completed_text(new.name)}\n\n{bot.get_text('REPLACE_CANCELLED_SHARED', bot.names_text([twin.name]))}"])
+
+# Calling a replacement off, from either screen
+fresh()
+minimum(7)
+first, second = seeded_old(1), seeded_old(1, directory="/media/older")
+new = CLIENT.put(movie(progress=100.0))
+bot.schedule_replace(new, [first, second], MOVIE_RENAMED)
+check("several old ones are told as the first and how many more", bot.pending_detail_line(CLIENT.get_torrent(new.id)),
+	bot.get_text("INFO_REPLACES", bot.get_text("REPLACE_AND_MORE", f"<b>{bot.html.escape(first.name)}</b>", 1),
+		bot.get_text("REPLACE_WHEN_IN", bot.format_eta(6 * DAY))))
+CLIENT.torrents[first.id].seeding_time = 8 * DAY
+states = poll(poll(None))
+check("and they all wait for the one that has seeded the least", removals(), [])
+check("from an old one only its part is called off", (bot.cancel_pending_of(first.id), pending(new)["old"]), (True, [second.id]))
+check("from the new one, all of it", (bot.cancel_pending_of(new.id), bot.pending_replaces.entries()), (True, {}))
+check("and there is nothing to call off twice", bot.cancel_pending_of(new.id), False)
+CLIENT.torrents[second.id].seeding_time = 8 * DAY
+states = poll(states)
+check("called off, nothing is deleted when the time would have come", (removals(), NOTIFIED), ([], []))
+nav = bot.new_nav_context(new.id, "all", "0")
+bot.schedule_replace(new, [first])
+RENDERED.clear()
+press("rpCancel", nav)
+check("the button calls it off and goes back to the torrent", (bot.pending_replaces.entries(), RENDERED), ({}, [(new.id, "all", "0")]))
+text, _ = press("rpCancel", "000000")
+check("an expired button says so", text, bot.get_text("REPLACE_PICK_EXPIRED"))
+
+# What the file holds is never trusted
+with open(bot.pending_replaces.STATE_FILE, "w", encoding="utf-8") as state_file:
+	state_file.write('{"pending": {"a": {"old": ["b"]}, "c": {"old": []}, "d": "nonsense", "e": {"old": ["f"], "name": 5, "added": {"f": "x", "e": 12}}}}')
+bot.pending_replaces.reset_for_tests()
+check("a file written by hand is read for what it has that makes sense",
+	{new_id: (entry["old"], entry["name"], entry["added"]) for new_id, entry in bot.pending_replaces.entries().items()},
+	{"a": (["b"], None, {}), "e": (["f"], None, {"e": 12})})
+with open(bot.pending_replaces.STATE_FILE, "w", encoding="utf-8") as state_file:
+	state_file.write("not json")
+bot.pending_replaces.reset_for_tests()
+check("and one that cannot be read is no replacement at all", bot.pending_replaces.entries(), {})
+
+# Called off while the monitor was about to do it: the button wins, nothing is deleted
+fresh()
+minimum(7)
+old = seeded_old(8, name="Old.Film.1999.720p.mkv")
+new = CLIENT.put(movie(name="Film Remastered.mkv", progress=100.0))
+read_before = bot.schedule_replace(new, [old])
+bot.cancel_pending_of(new.id)
+check("a replacement called off after the monitor read it is not done", (bot.run_pending_replace(new.id, read_before), removals()), (None, []))
+changed = bot.schedule_replace(new, [old])
+other = seeded_old(8, name="Another.Old.1999.mkv", directory="/media/other")
+bot.schedule_replace(new, [other])
+check("nor one that has changed since: what the monitor read is not what there is", (bot.run_pending_replace(new.id, changed), removals()), (None, []))
+check("what there is now is done whole", (bot.run_pending_replace(new.id, pending(new)) is not None, removals()),
+	(True, [("remove_torrents", sorted([old.id, other.id]), True)]))
+
+# The state keeps a torrent on one side of one replacement
+fresh()
+first, second, third = (CLIENT.put(movie(name=f"Kept.{n}.mkv", progress=100.0)) for n in (1, 2, 3))
+check("a replacement is written down", bot.schedule_replace(first, [second])["old"], [second.id])
+check("a torrent being replaced cannot be replaced by another too", bot.schedule_replace(third, [second]), None)
+check("nor replace one itself", bot.schedule_replace(second, [third]), None)
+check("nor can the one that replaces be replaced meanwhile", bot.schedule_replace(third, [first]), None)
+check("a torrent does not replace itself", bot.schedule_replace(third, [third]), None)
+check("one more for the same new torrent joins what it already replaces", bot.schedule_replace(first, [third])["old"], [second.id, third.id])
+check("and nothing else was written down", list(bot.pending_replaces.entries()), [first.id])
+
+# An old one being checked is not one that never finished: it owes what it owed
+checking = movie(progress=0.0)
+checking.status, checking.seeding_time, checking.completed_date = TorrentStatus.CHECKING, DAY, time.time() - 3 * DAY
+check("a finished torrent being checked still owes its seeding", bot.pending_replaces.seconds_left(checking, 7 * DAY, now, now), (6 * DAY, True))
+checking.completed_date = None
+check("even when the manager forgets when it finished", bot.pending_replaces.seconds_left(checking, 7 * DAY, now, now), (6 * DAY, True))
+checking.status = TorrentStatus.QUEUED
+check("or it is waiting to be checked", bot.pending_replaces.seconds_left(checking, 7 * DAY, now, now), (6 * DAY, True))
+checking.status, checking.completed_date = TorrentStatus.PAUSED, time.time() - 3 * DAY
+check("one that finished is never taken for unfinished, whatever its progress says", bot.pending_replaces.seconds_left(checking, 7 * DAY, now, now), (6 * DAY, True))
+fresh(auto_rename=True, auto_replace=True)
+minimum(7)
+old = seeded_old(1)
+new = CLIENT.put(movie())
+states = finish(new, poll(None))
+CLIENT.torrents[old.id].status, CLIENT.torrents[old.id].progress, CLIENT.torrents[old.id].completed_date = TorrentStatus.CHECKING, 0.0, time.time() - DAY
+states = poll(poll(states))
+check("a recheck of the old one does not get it deleted before its time", (removals(), pending(new)["old"]), ([], [old.id]))
+
+# A new one the manager has a problem with is no copy to keep: it waits
+fresh()
+old = CLIENT.put(movie(name="Old.Film.1999.720p.mkv", progress=100.0))
+new = CLIENT.put(movie(name="Film Remastered.mkv", progress=100.0))
+states = poll(None)
+bot.schedule_replace(new, [old])
+CLIENT.torrents[new.id].status, CLIENT.torrents[new.id].error_message = TorrentStatus.ERROR, "No data found"
+states = poll(states)
+check("a new torrent in error does not replace anything", removals(), [])
+check("and the screen tells what it waits for", bot.pending_detail_line(CLIENT.get_torrent(new.id)),
+	bot.get_text("INFO_REPLACES", bot.names_text([old.name]), bot.get_text("REPLACE_WHEN_ERROR")))
+CLIENT.torrents[new.id].error_is_tracker = True
+states = poll(states)
+check("an error of the tracker is no problem with the data", removals(), [("remove_torrents", [old.id], True)])
+
+# Files the manager does not tell: nothing is deleted without knowing what is shared
+fresh()
+old = CLIENT.put(movie(name="Old.Film.1999.720p.mkv", progress=100.0))
+new = CLIENT.put(movie(name="Film Remastered.mkv", progress=100.0))
+CLIENT.torrents[old.id].files = []
+_, markup = bot.build_replace_pick(new.id, "all", "0", "film")
+text, markup = press_call(buttons(markup)[0])
+check("a torrent whose files the manager does not tell cannot be picked", (text, [b.split("|")[0] for b in buttons(markup)]),
+	(bot.get_text("REPLACE_PICK_UNKNOWN"), ["info", "cerrar"]))
+states = poll(None)
+CLIENT.torrents[old.id].files = [(old.name, 1000, True)]
+bot.schedule_replace(new, [old])
+CLIENT.torrents[old.id].files = []
+states = poll(states)
+check("nor is it deleted when its time comes", (removals(), pending(new)["old"]), ([], [old.id]))
+CLIENT.torrents[old.id].total_size = -1
+states = poll(states)
+check("one with no size has nothing on disk (a magnet without metadata): it goes", removals(), [("remove_torrents", [old.id], True)])
+
+# Download Station lists the files without their folder, which has the title and is deleted whole
+FakeClient.files_under_title = True
+fresh(supports_rename=False)
+kept, same_title, inside, apart = (movie(name=name, progress=100.0) for name in ("Show S01", "Show S01", "Extras", "Other S01"))
+kept.files, same_title.files = [("E01.mkv", 500, True)], [("E02.mkv", 500, True)]
+inside.download_dir, inside.files = "/downloads/Show S01", [("making-of.mkv", 500, True)]
+apart.files = [("E01.mkv", 500, True)]
+single = movie(name="Film.mkv", progress=100.0)
+check("two tasks with the same title in the same folder share their data, whatever their files are called", bot.share_data(kept, same_title), True)
+check("so does a task saved inside the folder of another", (bot.share_data(kept, inside), bot.share_data(inside, kept)), (True, True))
+check("but not two with files of the same name under different titles", bot.share_data(kept, apart), False)
+check("a task of a single file is that file", bot.torrent_paths(single), {"/downloads/Film.mkv"})
+for torrent in (kept, same_title):
+	CLIENT.put(torrent)
+_, markup = bot.build_replace_pick(kept.id, "all", "0", "show")
+text, _ = press_call(buttons(markup)[0])
+check("and such a task cannot be picked to be replaced", text, bot.get_text("REPLACE_PICK_SHARED", bot.html.escape(same_title.name)))
+FakeClient.files_under_title = False
+check("where the files come with their folder, only a file of both is shared", bot.share_data(kept, same_title), False)
+
+# The old one had already stopped at its limit when the new one arrived: nothing to wait for
+FakeClient.supports_ratio_limit = True
+fresh(auto_rename=True, auto_replace=True)
+minimum(7)
+old = seeded_old(2, status=TorrentStatus.PAUSED)
+old.ratio, old.ratio_limit = 1.0, 1.0
+new = CLIENT.put(movie())
+finish(new, poll(None))
+check("an old one that had stopped at its limit is replaced on completion", removals(), [("remove_torrents", [old.id], True)])
+fresh(auto_rename=True, auto_replace=True)
+minimum(7)
+old = seeded_old(2, status=TorrentStatus.PAUSED)
+old.ratio, old.ratio_limit = 0.4, 1.0
+new = CLIENT.put(movie())
+finish(new, poll(None))
+check("one paused short of its limit is not: someone paused it", (removals(), pending(new)["old"]), ([], [old.id]))
+
+# The new one reaches its limit while it waits: it stays, or the old copy would never go
+fresh()
+minimum(7)
+bot_settings.set("auto_remove_ratio", True)
+bot_settings.set("notify_auto_removed", False)
+old = seeded_old(1, name="Old.Film.1999.720p.mkv")
+new = CLIENT.put(movie(name="Film Remastered.mkv", progress=100.0))
+new.status, new.ratio, new.ratio_limit = TorrentStatus.SEEDING, 1.0, 1.0
+states = poll(None)
+bot.schedule_replace(new, [old])
+CLIENT.torrents[new.id].status = TorrentStatus.PAUSED
+states = poll(states)
+check("a torrent that waits to replace another is not removed at its limit", (removals(), new.id in CLIENT.torrents), ([], True))
+CLIENT.torrents[old.id].seeding_time = 7 * DAY
+states = poll(states)
+check("once it has replaced it, it is: first the old one with its data, then it, keeping its files",
+	removals(), [("remove_torrents", [old.id], True), ("remove_torrents", [new.id], False)])
+bot_settings.set("auto_remove_ratio", False)
+bot_settings.set("notify_auto_removed", True)
+FakeClient.supports_ratio_limit = False
+
+# A torrent removed and added again under its id is another torrent: what the old one was to do is not done
+fresh()
+old = CLIENT.put(movie(name="Old.Film.1999.720p.mkv", progress=100.0))
+new = CLIENT.put(movie(name="Film Remastered.mkv"))
+old.added_date, new.added_date = 1700000000, 1700001000
+states = poll(None)
+bot.schedule_replace(new, [old])
+CLIENT.torrents[new.id].added_date = 1700009000
+states = poll(states)
+check("the replacement of a torrent added again under its id is forgotten", bot.pending_replaces.entries(), {})
+states = finish(new, states)
+check("and nothing is deleted when it completes", removals(), [])
+fresh()
+old = CLIENT.put(movie(name="Old.Film.1999.720p.mkv", progress=100.0))
+new = CLIENT.put(movie(name="Film Remastered.mkv", progress=100.0))
+old.added_date, new.added_date = 1700000000, 1700001000
+bot.schedule_replace(new, [old])
+CLIENT.torrents[old.id].added_date = 1700500000
+told = bot.run_pending_replace(new.id, pending(new))
+check("an id that names another torrent now (the bot was not there to see it change) is never deleted",
+	(removals(), bot.pending_replaces.entries(), told),
+	([], {}, bot.get_text("REPLACE_CANCELLED_OLD_GONE", bot.html.escape(new.name), bot.names_text([old.name]))))
+
+# A deletion the manager refuses for good is not tried forever
+fresh()
+old = CLIENT.put(movie(name="Old.Film.1999.720p.mkv", progress=100.0))
+new = CLIENT.put(movie(name="Film Remastered.mkv", progress=100.0))
+states = poll(None)
+bot.schedule_replace(new, [old])
+CLIENT.fail_remove = bot.PermanentTorrentError("Deleting the data needs File Station")
+states = poll(states)
+check("a deletion refused for good is told as given up", texts(),
+	[due_text(new.name, bot.get_text("REPLACE_FAILED", "Deleting the data needs File Station") + "\n" + bot.get_text("REPLACE_GAVE_UP"))])
+states = poll(states)
+check("and not tried again", (len(removals()), bot.pending_replaces.entries(), len(NOTIFIED)), (1, {}, 1))
+CLIENT.fail_remove = None
+
+bot.render_detail = _real_render_detail
+fresh()
+
+# ---------------------------------------------------------------------------
 # 11. SETTINGS
 # ---------------------------------------------------------------------------
 
@@ -1809,8 +2515,23 @@ for auto_rename, rename_files, rename_external, supports_rename in itertools.pro
 	check(f"{label} the rename is offered when the manager can rename", "toggleSetting|auto_rename" in buttons, supports_rename)
 	check(f"{label} the files scope only under an active rename", "toggleSetting|auto_rename_files" in buttons, children)
 	check(f"{label} the external scope only under an active rename", "toggleSetting|auto_rename_external" in buttons, children)
-	check(f"{label} the replace only under an active rename", "toggleSetting|auto_replace" in buttons, children)
-	check(f"{label} and so is its summary", bot.get_text("SETTINGS_AUTO_REPLACE", "").split(":")[0] in text, children)
+	# What happens when the name is taken is set on the screen of the replacement: the rename one only tells it
+	replace_text, replace_buttons = settings_screen("replace")
+	check(f"{label} the replacement has its own section, whatever the manager can do", "settings|replace" in main_buttons, True)
+	check(f"{label} replacing without asking is not offered among the rename settings", "toggleSetting|auto_replace" in buttons, False)
+	check(f"{label} but only on the screen of the replacement, under an active rename", "toggleSetting|auto_replace" in replace_buttons, children)
+	check(f"{label} the rename screen tells what happens to a taken name, and where it is changed",
+		(bot.get_text("SETTINGS_AUTO_REPLACE", "").split(":")[0] in text, bot.get_text("SETTINGS_RENAME_REPLACE_WHERE") in text),
+		(supports_rename, supports_rename))
+	check(f"{label} and so does the screen of the replacement, when the manager can rename",
+		bot.get_text("SETTINGS_AUTO_REPLACE", "").split(":")[0] in replace_text, supports_rename)
+	check(f"{label} which says why it cannot be without asking while the rename is off",
+		bot.get_text("SETTINGS_REPLACE_NEEDS_RENAME") in replace_text, supports_rename and not auto_rename)
+	check(f"{label} replacing by name is only told of where the manager can rename",
+		bot.get_text("SETTINGS_REPLACE_HELP_NAME").strip() in replace_text, supports_rename)
+	check(f"{label} the minimum is always there, with its days to pick and the one to type",
+		[b for b in replace_buttons if b.startswith("replaceMin")],
+		["replaceMinSet|0", "replaceMinSet|3", "replaceMinSet|7", "replaceMinSet|14", "replaceMinAsk"])
 	if children:
 		check(f"{label} the files scope goes right under the rename",
 			buttons.index("toggleSetting|auto_rename_files"), buttons.index("toggleSetting|auto_rename") + 1)
@@ -1833,6 +2554,203 @@ configure(auto_rename=True, rename_files=True, rename_external=True)
 bot_settings.set("auto_replace", True)
 toggle("auto_rename")
 check("turning the rename off turns the replace off", bot_settings.get("auto_replace"), False)
+
+# The screen of the replacement: the mode in words, the minimum with the mark on what is chosen, the ones waiting
+def calls_of(markup):
+	return [b.callback_data for row in markup.keyboard for b in row] if markup else []
+
+
+def replace_screen():
+	text, markup = bot.build_settings("replace")
+	return text, [(b.text, b.callback_data) for row in markup.keyboard for b in row], [len(row) for row in markup.keyboard]
+
+
+def marked(screen_buttons):
+	return [call for label, call in screen_buttons if label.startswith("✅") and call.startswith("replaceMin")]
+
+
+fresh(auto_rename=True)
+check("a fresh install replaces without waiting", (bot.replace_min_days(), marked(replace_screen()[1])), (0, ["replaceMinSet|0"]))
+text, shown, rows = replace_screen()
+check("the switch of it all first, then asking or not, then the days side by side between no minimum and the one to type", rows[:5], [1, 1, 1, 3, 1])
+check("the switch is on in a fresh install", (bot.replace_enabled(), shown[0][1], shown[0][0].startswith("✅")), (True, "toggleSetting|replace_enabled", True))
+check("named as days", [label for label, call in shown if call.startswith("replaceMinSet|") and call != "replaceMinSet|0"],
+	[bot.days_text(days) for days in bot.REPLACE_MIN_PRESETS])
+check("and the screen says that nothing is waited for", bot.get_text("SETTINGS_REPLACE_MIN_OFF") in text, True)
+check("asked before replacing, as the completion notice is on", bot.get_text("SETTINGS_AUTO_REPLACE", bot.get_text("REPLACE_MODE_ASK")) in text, True)
+press("replaceMinSet", 7)
+text, shown, _ = replace_screen()
+check("picking some days sets them and moves the mark", (bot.replace_min_days(), marked(shown)), (7, ["replaceMinSet|7"]))
+check("and the screen tells them", bot.get_text("SETTINGS_REPLACE_MIN_ON", bot.days_text(7)) in text, True)
+check("as the main screen does", bot.get_text("SETTINGS_ROW_REPLACE", bot.get_text("REPLACE_ROW_AFTER", bot.days_text(7))) in
+	[b.text for row in bot.build_settings()[1].keyboard for b in row], True)
+bot_settings.set("replace_min_seed_days", 5)
+text, shown, _ = replace_screen()
+check("days that are none of the offered ones are marked on the one to type, which tells them",
+	[label for label, call in shown if call == "replaceMinAsk"], [f"✅ {bot.get_text('BUTTON_REPLACE_MIN_CUSTOM')} ({bot.days_text(5)})"])
+check("and on no other", marked(shown), ["replaceMinAsk"])
+for refused in ("-1", "nonsense", "99999"):
+	press("replaceMinSet", refused)
+check("a button with days that cannot be changes nothing", bot.replace_min_days(), 5)
+press("replaceMinSet", 0)
+check("no minimum is one more to pick", (bot.replace_min_days(), marked(replace_screen()[1])), (0, ["replaceMinSet|0"]))
+check("which the main screen tells too", bot.get_text("SETTINGS_ROW_REPLACE", bot.get_text("REPLACE_ROW_NOW")) in
+	[b.text for row in bot.build_settings()[1].keyboard for b in row], True)
+bot_settings.set("auto_replace", True)
+check("without asking is told as such", bot.get_text("SETTINGS_AUTO_REPLACE", bot.get_text("REPLACE_MODE_AUTO")) in replace_screen()[0], True)
+bot_settings.set("auto_replace", False)
+bot_settings.set("notify_completed", False)
+check("with the completion notice off nobody is asked, and the screen does not say they are",
+	bot.get_text("SETTINGS_AUTO_REPLACE", bot.get_text("REPLACE_MODE_NONE")) in replace_screen()[0], True)
+bot_settings.set("notify_completed", True)
+press("toggleSetting", "auto_replace")
+check("its switch stays on the screen of the replacement", (bot_settings.get("auto_replace"), "toggleSetting|auto_replace" in calls_of(EDITS[-1][1]),
+	bot.get_text("SETTINGS_REPLACE_TITLE") in EDITS[-1][0]), (True, True, True))
+bot_settings.set("auto_replace", False)
+
+# The switch of it all: off, no torrent replaces another, by name or by hand, and what was scheduled waits
+def switch_off():
+	bot_settings.set("replace_enabled", False)
+
+
+fresh(auto_rename=True)
+old_copy()
+new = CLIENT.put(movie())
+switch_off()
+lines = bot.auto_rename_lines(CLIENT.get_torrent(new.id))
+check("off, the add promises no replacement", [line for line in lines if line in (bot.get_text("REPLACE_HINT_ASK"), bot.get_text("REPLACE_HINT_AUTO"))], [])
+finish(new, poll(None))
+check("off, a download that could replace another is only told as completed", (texts(), MARKUPS, removals()), ([completed_text(new.name)], [None], []))
+fresh(auto_rename=True, auto_replace=True)
+old_copy()
+new = CLIENT.put(movie())
+switch_off()
+finish(new, poll(None))
+check("off, nothing is replaced without asking either", (texts(), removals(), renames()), ([completed_text(new.name)], [], []))
+check("and the bot does not count itself as replacing", bot.auto_replace_enabled(), False)
+fresh(notify_completed=False, auto_rename=True, auto_replace=True)
+old_copy()
+new = CLIENT.put(movie())
+switch_off()
+finish(new, poll(None))
+check("off and with the completion notice off, nothing is told nor done", (NOTIFIED, removals()), ([], []))
+
+fresh()
+minimum(7)
+old = seeded_old(1, name="Old.Film.1999.720p.mkv")
+new = CLIENT.put(movie(name="Film Remastered.mkv", progress=100.0))
+states = poll(None)
+bot.schedule_replace(new, [old])
+switch_off()
+CLIENT.torrents[old.id].seeding_time = 9 * DAY
+for _ in range(3):
+	states = poll(states)
+check("off, a scheduled replacement whose time has come is not done", (removals(), NOTIFIED, pending(new)["old"]), ([], [], [old.id]))
+paused = bot.get_text("REPLACE_WHEN_PAUSED")
+check("the screen of the new one tells it is on hold", bot.pending_detail_line(CLIENT.get_torrent(new.id)), bot.get_text("INFO_REPLACES", bot.names_text([old.name]), paused))
+check("and so does the one of the old one", bot.pending_detail_line(CLIENT.get_torrent(old.id)), bot.get_text("INFO_REPLACED_BY", bot.names_text([new.name]), paused))
+text, markup = bot.build_settings("scheduled")
+check("and the list, which still lets it be called off", (bot.get_text("SETTINGS_SCHEDULED_HELP_OFF") in text, f"· {paused}" in text, calls_of(markup)[0].split("|")[0]), (True, True, "rpDrop"))
+text, shown, rows = replace_screen()
+check("off, the screen has the switch and the way to what is on hold, and nothing else to set",
+	([call.split("|")[0] if call.startswith("toggle") else call for _, call in shown], shown[0][0].startswith("❌")),
+	(["toggleSetting", bot.settings_call("scheduled"), bot.settings_call(), "cerrar"], True))
+check("and says what being off means, and that one is waiting", (bot.get_text("SETTINGS_REPLACE_OFF") in text, bot.get_text("SETTINGS_REPLACE_OFF_PENDING", 1) in text), (True, True))
+check("the main screen tells it is off, and still counts what waits",
+	bot.get_text("SETTINGS_ROW_REPLACE", bot.get_text("REPLACE_ROW_OFF") + bot.get_text("REPLACE_ROW_PENDING", 1)) in [b.text for row in bot.build_settings()[1].keyboard for b in row], True)
+check("the rename screen does not say anybody will be asked", bot.get_text("SETTINGS_AUTO_REPLACE", bot.get_text("REPLACE_MODE_OFF")) in bot.build_settings("rename")[0], True)
+press("toggleSetting", "replace_enabled")
+check("the switch turns it back on, on its own screen", (bot.replace_enabled(), bot.get_text("SETTINGS_REPLACE_TITLE") in EDITS[-1][0], "replaceMinAsk" in calls_of(EDITS[-1][1])), (True, True, True))
+states = poll(states)
+check("and what was waiting is done on the next poll", (removals(), bot.pending_replaces.entries()), ([("remove_torrents", [old.id], True)], {}))
+
+# A torrent marked by hand finishes while it is off: told as completed, and it keeps waiting
+fresh()
+old = CLIENT.put(movie(name="Old.Film.1999.720p.mkv", progress=100.0))
+new = CLIENT.put(movie(name="Film Remastered.mkv"))
+states = poll(None)
+bot.schedule_replace(new, [old])
+switch_off()
+states = finish(new, states)
+check("off, the completion of a marked torrent deletes nothing and says nothing of it", (texts(), removals(), pending(new)["old"]), ([completed_text(new.name)], [], [old.id]))
+bot_settings.set("replace_enabled", True)
+states = poll(states)
+check("switched on, it replaces what it was marked to", removals(), [("remove_torrents", [old.id], True)])
+
+# The buttons left in the chats from when it was on do nothing, and say why
+fresh(auto_rename=True)
+old = old_copy()
+new = CLIENT.put(movie(progress=100.0))
+_, offer_markup = press("replace", new.id)
+confirm_call = calls_of(offer_markup)[0]
+_, pick_markup = bot.build_replace_pick(new.id, "all", "0", "movie")
+pick_call = calls_of(pick_markup)[0]
+_, pick_confirm = press_call(pick_call)
+nav = bot.new_nav_context(new.id, "all", "0")
+switch_off()
+for call in (bot.build_call("replace", new.id), confirm_call, bot.build_call("rpAsk", nav), pick_call, calls_of(pick_confirm)[0]):
+	text, markup = press_call(call)
+	check(f"off, the {call.split('|')[0]} button of before says it is off and where it is switched on",
+		(text, calls_of(markup)), (bot.get_text("REPLACE_DISABLED"), [bot.settings_call("replace"), "cerrar"]))
+check("and none of them deleted nor scheduled anything", (removals(), bot.pending_replaces.entries(), bot.pending_inputs), ([], {}, {}))
+text, markup = press("replaceSkip", new.id)
+check("declining an offer of before still tidies its notice", (text, markup), (completed_text(new.name), None))
+bot_settings.set("replace_enabled", True)
+bot.schedule_replace(new, [old])
+switch_off()
+RENDERED.clear()
+bot.render_detail, _detail_before = (lambda chat_id, message_id, torrent_id, filter_key, page, thread_id=None: RENDERED.append((torrent_id, filter_key, page))), bot.render_detail
+press("rpCancel", nav)
+bot.render_detail = _detail_before
+check("calling a replacement off works while it is off too", (bot.pending_replaces.entries(), RENDERED), ({}, [(new.id, "all", "0")]))
+
+# The ones waiting: listed with when, and called off from the list
+fresh()
+minimum(7)
+text, shown, _ = replace_screen()
+check("with nothing scheduled there is no list to open", [call for _, call in shown if call == bot.settings_call("scheduled")], [])
+text, markup = bot.build_settings("scheduled")
+check("and the list, opened from an old button, says there is none",
+	(bot.get_text("SETTINGS_SCHEDULED_EMPTY") in text, calls_of(markup)), (True, [bot.settings_call("replace"), "cerrar"]))
+first_old, second_old = seeded_old(1, name="Old.One.1999.mkv"), seeded_old(3, name="Old.Two.2001.mkv", directory="/media/two")
+first_new = CLIENT.put(movie(name="New.One.1999.mkv", progress=100.0))
+second_new = CLIENT.put(movie(name="New.Two.2001.mkv"))
+bot.schedule_replace(first_new, [first_old])
+bot.schedule_replace(second_new, [second_old])
+text, shown, _ = replace_screen()
+check("with some scheduled the screen tells how many, and that the minimum is theirs too", bot.get_text("SETTINGS_REPLACE_PENDING", 2) in text, True)
+check("and opens their list", [label for label, call in shown if call == bot.settings_call("scheduled")], [bot.get_text("BUTTON_REPLACE_SCHEDULED", 2)])
+check("the main screen counts them", bot.get_text("SETTINGS_ROW_REPLACE", bot.get_text("REPLACE_ROW_AFTER", bot.days_text(7)) + bot.get_text("REPLACE_ROW_PENDING", 2)) in
+	[b.text for row in bot.build_settings()[1].keyboard for b in row], True)
+text, markup = bot.build_settings("scheduled")
+check("each one is listed with what it deletes and when",
+	(f"{bot.get_text('SCHEDULED_ITEM', 1, 'New.One.1999.mkv', bot.names_text(['Old.One.1999.mkv']))} · {bot.get_text('REPLACE_WHEN_IN', bot.format_eta(6 * DAY))}" in text,
+	f"{bot.get_text('SCHEDULED_ITEM', 2, 'New.Two.2001.mkv', bot.names_text(['Old.Two.2001.mkv']))} · {bot.get_text('REPLACE_WHEN_DOWNLOADED')}" in text), (True, True))
+check("with a button to call each one off, and the way back to the replacement",
+	([b.split("|")[0] for b in calls_of(markup)], [b.text for row in markup.keyboard for b in row][:2]),
+	(["rpDrop", "rpDrop", "settings", "cerrar"], [bot.get_text("BUTTON_SCHEDULED_CANCEL", 1, "New.One.1999.mkv"), bot.get_text("BUTTON_SCHEDULED_CANCEL", 2, "New.Two.2001.mkv")]))
+check("the buttons fit in callback_data", all(len(b.encode()) <= bot.MAX_CALLBACK_DATA_BYTES for b in calls_of(markup)), True)
+drop_second = calls_of(markup)[1]
+text, markup = press_call(drop_second)
+check("calling one off forgets only that one, and nothing is deleted", (list(bot.pending_replaces.entries()), removals()), ([first_new.id], []))
+check("and the list is shown again, with what is left", (bot.get_text("SETTINGS_SCHEDULED_TITLE") in text, "New.Two.2001.mkv" in text, "New.One.1999.mkv" in text), (True, False, True))
+press_call(drop_second)
+check("the same button pressed again calls off nothing else: it was the second of a list that is gone", list(bot.pending_replaces.entries()), [first_new.id])
+press("rpDrop", "s000000", 0)
+check("nor does a button of an expired list", list(bot.pending_replaces.entries()), [first_new.id])
+text, markup = press_call(calls_of(markup)[0])
+check("calling the last one off goes back to the screen of the replacement", (bot.pending_replaces.entries(), bot.get_text("SETTINGS_REPLACE_TITLE") in text), ({}, True))
+CLIENT.fail_get = TorrentClientError("Manager busy")
+bot.schedule_replace(first_new, [first_old])
+text, markup = bot.build_settings("scheduled")
+CLIENT.fail_get = None
+check("a manager that does not answer still lists them, without the when", (bot.get_text("SCHEDULED_ITEM", 1, "New.One.1999.mkv", bot.names_text(["Old.One.1999.mkv"])) in text.split("\n\n"), "rpDrop" in calls_of(markup)[0]), (True, True))
+for extra in range(bot.SCHEDULED_LISTED + 2):
+	bot.pending_replaces.schedule(f"n{extra}", f"New {extra}", [(f"o{extra}", f"Old {extra}")])
+text, markup = bot.build_settings("scheduled")
+check("more than fit are counted, not listed",
+	(len([b for b in calls_of(markup) if b.startswith("rpDrop")]), bot.get_text("SCHEDULED_MORE", 3) in text), (bot.SCHEDULED_LISTED, True))
+fresh()
 check("turning the rename off turns the files scope off", bot_settings.get("auto_rename_files"), False)
 check("turning the rename off turns the external scope off", bot_settings.get("auto_rename_external"), False)
 toggle("auto_rename")

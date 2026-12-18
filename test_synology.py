@@ -810,6 +810,9 @@ check("a task with bytes still missing is never 100 %, however little is left (4
 	(by_id[nearly].progress, by_id[nearly].is_finished), (99.99, False))
 check("nor in its detail", client.get_torrent(nearly).progress, 99.99)
 check("ratio, peers and seeding time", (by_id[ubuntu].ratio, by_id[ubuntu].peers, by_id[ubuntu].seeding_time), (2.0, 3, 3600))
+check("a finished task is done seeding for good, which a seeding or a downloading one is not, whatever way the status comes",
+	[by_id[i].seeding_ended for i in (finished, ubuntu, debian, queued)], [True, False, False, False])
+check("and its detail says so too", (client.get_torrent(finished).seeding_ended, client.get_torrent(ubuntu).seeding_ended), (True, False))
 check("tracker hosts, once each", by_id[ubuntu].trackers, ["tracker.example.org", "other.example.net"])
 check("the reason of an error", by_id[failing].error_message, "The disk is full")
 check("the folder and the dates", (by_id[debian].download_dir, by_id[debian].added_date), ("video/library", dsm.tasks[debian]["create_time"]))

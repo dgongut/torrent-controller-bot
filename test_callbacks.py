@@ -345,8 +345,8 @@ def normalize(call):
 			parts.append("<ctx>")
 		elif re.fullmatch(r"t[0-9a-f]{6}", part):
 			parts.append("t<ctx>")
-		elif re.fullmatch(r"[mr][0-9a-f]{6}", part):
-			parts.append(f"{part[0]}<ctx>")  # What a mass action or a replace counted
+		elif re.fullmatch(r"[mrps][0-9a-f]{6}", part):
+			parts.append(f"{part[0]}<ctx>")  # What a mass action or a replace counted, a search to replace found, or a list of scheduled ones
 		else:
 			parts.append(part)
 	return "|".join(parts)
@@ -414,7 +414,7 @@ for label, profile in PROFILES.items():
 					"settings", "toggleSetting", "favDirsMenu", "tplMenu", "trackers", "goto",
 					"categories", "catMenu", "catSet", "folder", "folderManual", "filesAll", "filesAllOk",
 					"ratioMenu", "ratioSet", "globalRatioSet", "reannounce", "massSpeedAsk", "tlAdd", "tlRule", "tlRatio", "tlDel", "tlDelOk",
-					"sort", "sortSet", "filePrio", "folderPrio"):
+					"sort", "sortSet", "filePrio", "folderPrio", "replaceMinAsk", "replaceMinSet"):
 		check(f"[{label}] the crawler reached the {command} screen", command in reached, True)
 	if profile["files"] is SERIES_FILES:
 		check(f"[{label}] the crawler reached the folder suggestion", "folderAuto" in reached, True)
@@ -2630,6 +2630,185 @@ check("more than a keyboard holds is lowered to 90", config_with(TORRENTS_PER_PA
 check("not a number falls back to 10", config_with(TORRENTS_PER_PAGE="diez")[0], "10")
 check("an empty host and protocol take their defaults", config_with(TORRENT_CLIENT_HOST="", TORRENT_CLIENT_PROTOCOL=" ")[1:3], ["localhost", "http"])
 check("HTTPS in capitals is understood", config_with(TORRENT_CLIENT_PROTOCOL="HTTPS")[2], "https")
+
+# ---------------------------------------------------------------------------
+# REPLACING BY HAND and the seeding minimum: every screen, with every kind of name
+# ---------------------------------------------------------------------------
+
+def typed(text):
+	"""The screen an answer to a question brings"""
+	EDITS.clear()
+	REJECTIONS.clear()
+	bot_module.handle_text(tg_message(text))
+	return EDITS[-1] if EDITS else None
+
+
+def forget_replacements():
+	for new_id in bot_module.pending_replaces.entries():
+		bot_module.pending_replaces.cancel(new_id)
+
+
+def command_of(call):
+	return call.split("|")[0]
+
+
+DETAIL_CALL = bot_module.build_call("info", TORRENT_ID, config.FILTER_ALL, 0)
+
+# The torrents of this fake manager are the same files in the same folder:
+# none can replace another, deleting its data would delete them all
+bot_module.pending_inputs.clear()
+forget_replacements()
+bot_module.dispatch_callback(CHAT_ID, MESSAGE_ID, 1, next(c for c in buttons_of(press(DETAIL_CALL)) if command_of(c) == "rpAsk"))
+refused = press(next(c for c in buttons_of(typed("some")) if command_of(c) == "rpPick"))
+check("a torrent sharing its files cannot be picked", (get_text("REPLACE_PICK_SHARED", "").split("<b>")[0] in refused[0], [command_of(c) for c in buttons_of(refused)]),
+	(True, ["info", "cerrar"]))
+
+# For the rest, each one in a folder of its own
+_same_folder_torrent = fake_torrent
+
+
+def fake_torrent(torrent_id=TORRENT_ID):
+	torrent = _same_folder_torrent(torrent_id)
+	torrent.download_dir = f"{DIRS[0]}/{TORRENT_IDS.index(torrent_id)}"
+	return torrent
+
+
+bot_settings.set("replace_enabled", True)  # The crawler presses every switch it finds
+for label, profile in PROFILES.items():
+	PROFILE.update(profile)
+	bot_module.pending_inputs.clear()
+	forget_replacements()
+	bot_settings.set("replace_min_seed_days", 0)
+	where = f"[{label}] replacing by hand:"
+	REJECTIONS.clear()
+	detail = press(DETAIL_CALL)
+	ask = next((c for c in buttons_of(detail) if command_of(c) == "rpAsk"), None)
+	check(f"{where} the torrent screen offers it, and nothing to call off", [command_of(c) for c in buttons_of(detail) if command_of(c) in ("rpAsk", "rpCancel")], ["rpAsk"])
+	check(f"{where} next to the delete button", [[command_of(b.callback_data) for b in row] for row in detail[1].keyboard][-2], ["rpAsk", "delete"])
+	EDITS.clear()
+	bot_module.dispatch_callback(CHAT_ID, MESSAGE_ID, 1, ask)
+	check(f"{where} it asks for the name of the one to replace", (bot_module.pending_inputs.get((CHAT_ID, 1)) or {}).get("action"), "replacePick")
+	check(f"{where} telling which torrent stays", bot_module.html.escape(bot_module.clamp_text(fake_torrent().name))[:40] in EDITS[-1][0], True)
+	found = typed("some")
+	picks = [c for c in buttons_of(found) if command_of(c) == "rpPick"]
+	check(f"{where} the answer brings the other torrents to pick from", len(picks), bot_module.REPLACE_PICK_MAX)
+	check(f"{where} saying the ones that do not fit", get_text("REPLACE_PICK_MORE", len(TORRENT_IDS) - 1 - bot_module.REPLACE_PICK_MAX) in found[0], True)
+	check(f"{where} with the way to search again, back and out", [command_of(c) for c in buttons_of(found)[-3:]], ["rpAsk", "info", "cerrar"])
+	offered = bot_module.get_action_context(picks[0].split("|")[1], "p")["candidates"]
+	check(f"{where} never the torrent itself", TORRENT_ID in offered, False)
+	confirm = press(picks[0])
+	check(f"{where} picking one asks before deleting", [command_of(c) for c in buttons_of(confirm)], ["rpOk", "info"])
+	check(f"{where} for now, with no minimum", get_text("REPLACE_PICK_WHEN_NOW") in confirm[0], True)
+	CALLS.clear()
+	done = press(buttons_of(confirm)[0])
+	check(f"{where} confirming deletes it with its data, and only it",
+		[c for c in CALLS if c[0] == "remove_torrents"], [("remove_torrents", [offered[0]], True)])
+	check(f"{where} and tells it, with the way back to the torrent", [command_of(c) for c in buttons_of(done)], ["info", "cerrar"])
+
+	# With a minimum the old one has not seeded: scheduled, and told on the torrent screen
+	bot_settings.set("replace_min_seed_days", 7)
+	confirm = press(picks[1])
+	check(f"{where} with a minimum the confirmation says it will be later", get_text("REPLACE_PICK_WHEN_NOW") in confirm[0], False)
+	CALLS.clear()
+	told = press(buttons_of(confirm)[0])
+	check(f"{where} confirming then deletes nothing", [c for c in CALLS if c[0] == "remove_torrents"], [])
+	check(f"{where} it says it is scheduled, with the way back to the torrent",
+		(get_text("REPLACE_SCHEDULED", "", "").split("\n")[0] in told[0], [command_of(c) for c in buttons_of(told)]), (True, ["info", "cerrar"]))
+	detail = press(buttons_of(told)[0])
+	check(f"{where} and writes it down", {new_id: entry["old"] for new_id, entry in bot_module.pending_replaces.entries().items()},
+		{TORRENT_ID: [offered[1]]})
+	check(f"{where} the torrent screen tells it", get_text("INFO_REPLACES", "", "").split(":")[0] in detail[0], True)
+	check(f"{where} and offers to call it off instead of another replacement",
+		[command_of(c) for c in buttons_of(detail) if command_of(c) in ("rpAsk", "rpCancel")], ["rpCancel"])
+	old_detail = press(bot_module.build_call("info", offered[1], config.FILTER_ALL, 0))
+	check(f"{where} the screen of the old one tells it too", get_text("INFO_REPLACED_BY", "", "").split(":")[0] in old_detail[0], True)
+	check(f"{where} and can call it off as well", [command_of(c) for c in buttons_of(old_detail) if command_of(c) in ("rpAsk", "rpCancel")], ["rpCancel"])
+	detail = press(next(c for c in buttons_of(old_detail) if command_of(c) == "rpCancel"))
+	check(f"{where} calling it off forgets it", bot_module.pending_replaces.entries(), {})
+	check(f"{where} and the screen offers to replace again", [command_of(c) for c in buttons_of(detail) if command_of(c) in ("rpAsk", "rpCancel")], ["rpAsk"])
+	check(f"{where} Telegram took every screen", REJECTIONS, [])
+
+	# Switched off, the torrent screen does not offer to replace, but what is scheduled can still be called off
+	bot_settings.set("replace_enabled", False)
+	check(f"{where} with the replacement off the torrent screen does not offer it", [command_of(c) for c in buttons_of(press(DETAIL_CALL)) if command_of(c) in ("rpAsk", "rpCancel")], [])
+	bot_module.pending_replaces.schedule(TORRENT_ID, fake_torrent().name, [(offered[1], fake_torrent(offered[1]).name)])
+	on_hold = press(DETAIL_CALL)
+	check(f"{where} one scheduled before is told as on hold, with its button to call it off",
+		(get_text("REPLACE_WHEN_PAUSED") in on_hold[0], [command_of(c) for c in buttons_of(on_hold) if command_of(c) in ("rpAsk", "rpCancel")]), (True, ["rpCancel"]))
+	check(f"{where} and the delete button is still the last of its row", [command_of(b.callback_data) for b in on_hold[1].keyboard[-2]][-1], "delete")
+	forget_replacements()
+	bot_settings.set("replace_enabled", True)
+	check(f"{where} Telegram took those screens too", REJECTIONS, [])
+
+	# The same from a tracker filter, the longest there is
+	REJECTIONS.clear()
+	detail = press(bot_module.build_call("info", TORRENT_ID, tracker_filter(), 0))
+	bot_module.dispatch_callback(CHAT_ID, MESSAGE_ID, 1, next(c for c in buttons_of(detail) if command_of(c) == "rpAsk"))
+	found = typed("some")
+	confirm = press(next(c for c in buttons_of(found) if command_of(c) == "rpPick"))
+	press(buttons_of(confirm)[0])
+	check(f"{where} from a tracker filter every button fits too", REJECTIONS, [])
+	forget_replacements()
+
+PROFILE.update(PROFILES["plain names"])
+PROFILE["auto_managed"] = False
+bot_module.pending_inputs.clear()
+
+# Cancelling the question goes back to the torrent
+press(DETAIL_CALL)
+bot_module.dispatch_callback(CHAT_ID, MESSAGE_ID, 1, next(c for c in buttons_of(press(DETAIL_CALL)) if command_of(c) == "rpAsk"))
+back = typed("/cancel")
+check("cancelling the question brings the torrent screen back", "rpAsk" in [command_of(c) for c in buttons_of(back)], True)
+
+# The minimum is picked or typed on the screen of the replacement
+bot_settings.set("replace_min_seed_days", 0)
+replace_settings = press(bot_module.settings_call("replace"))
+check("the screen of the replacement tells there is no minimum", get_text("SETTINGS_REPLACE_MIN_OFF") in replace_settings[0], True)
+check("which the limits no longer deal with", "replaceMinAsk" in buttons_of(press(bot_module.settings_call("limits"))), False)
+picked = press(bot_module.build_call("replaceMinSet", 14))
+check("some days picked with their button are set, on that same screen",
+	(bot_settings.get("replace_min_seed_days"), get_text("SETTINGS_REPLACE_MIN_ON", bot_module.days_text(14)) in picked[0]), (14, True))
+for answer, stored, told in (("7", 7, "SETTINGS_UPDATED"), ("3 días", 3, "SETTINGS_UPDATED"), ("0,5", 0.5, "SETTINGS_UPDATED"),
+							("1 day", 1, "SETTINGS_UPDATED"), ("una semana", 1, "MOVER_ERROR_DAYS"), ("7 GB", 1, "MOVER_ERROR_DAYS"),
+							("9" * 400, bot_module.REPLACE_MIN_DAYS_MAX, "SETTINGS_UPDATED"), ("0", 0, "SETTINGS_UPDATED")):
+	bot_module.dispatch_callback(CHAT_ID, MESSAGE_ID, 1, bot_module.build_call("replaceMinAsk"))
+	check(f"the minimum is asked for [{answer}]", (bot_module.pending_inputs.get((CHAT_ID, 1)) or {}).get("action"), "replaceMin")
+	screen = typed(answer)
+	check(f"«{answer[:12]}» leaves the minimum at {stored}", bot_settings.get("replace_min_seed_days"), stored)
+	check(f"«{answer[:12]}» is answered on the screen of the replacement",
+		(screen[0].startswith(get_text(told)), get_text("SETTINGS_REPLACE_TITLE") in screen[0], "replaceMinAsk" in buttons_of(screen)), (True, True, True))
+	expected = get_text("SETTINGS_REPLACE_MIN_ON", bot_module.days_text(stored)) if stored else get_text("SETTINGS_REPLACE_MIN_OFF")
+	check(f"«{answer[:12]}» and the screen tells what there is", expected in screen[0], True)
+bot_module.pending_inputs.clear()
+
+bot_settings.set("replace_enabled", True)
+# With replacements scheduled, the screen and the question say that the minimum is theirs too, and the list opens
+check("with nothing scheduled the screen says nothing of it", get_text("SETTINGS_REPLACE_PENDING", 1)[:12] in press(bot_module.settings_call("replace"))[0], False)
+for profile_label, profile in PROFILES.items():
+	PROFILE.update(profile)
+	forget_replacements()
+	bot_settings.set("replace_min_seed_days", 7)
+	for new_id, old_id in zip(TORRENT_IDS[1:9:2], TORRENT_IDS[2:10:2]):
+		bot_module.pending_replaces.schedule(new_id, fake_torrent(new_id).name, [(old_id, fake_torrent(old_id).name)])
+	REJECTIONS.clear()
+	replace_settings = press(bot_module.settings_call("replace"))
+	check(f"[{profile_label}] with some scheduled the screen tells it", get_text("SETTINGS_REPLACE_PENDING", 4) in replace_settings[0], True)
+	listing = press(bot_module.settings_call("scheduled"))
+	drops = [c for c in buttons_of(listing) if command_of(c) == "rpDrop"]
+	check(f"[{profile_label}] the list has a button for each one, and the way back", ([command_of(c) for c in buttons_of(listing)], buttons_of(listing)[-2]),
+		(["rpDrop"] * 4 + ["settings", "cerrar"], bot_module.settings_call("replace")))
+	listing = press(drops[0])
+	check(f"[{profile_label}] calling one off leaves the others listed", (len(bot_module.pending_replaces.entries()), len([c for c in buttons_of(listing) if command_of(c) == "rpDrop"])), (3, 3))
+	check(f"[{profile_label}] Telegram took the screens of the settings", REJECTIONS, [])
+PROFILE.update(PROFILES["plain names"])
+PROFILE["auto_managed"] = False
+EDITS.clear()
+bot_module.dispatch_callback(CHAT_ID, MESSAGE_ID, 1, bot_module.build_call("replaceMinAsk"))
+check("and so does the question, before the minimum is changed", get_text("SETTINGS_REPLACE_PENDING", 3) in EDITS[-1][0], True)
+bot_module.pending_inputs.clear()
+forget_replacements()
+bot_settings.set("replace_min_seed_days", 0)
+fake_torrent = _same_folder_torrent
 
 if FAILED:
 	print(f"{len(FAILED)} FAILED:\n")

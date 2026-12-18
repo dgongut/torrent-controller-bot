@@ -290,6 +290,7 @@ class TorrentInfo:
 	upload_limit: int = -1  # KB/s this torrent may upload at, -1 none or unknown
 	seeding_time: int = -1  # seconds spent seeding, -1 unknown
 	seeding_time_limit: int = -1  # seconds of seeding before the client stops it, -1 none or unknown
+	seeding_ended: bool = False  # The manager is done seeding it and will not seed it again (Download Station tells)
 	forced: bool = False  # Started by force: the client does not stop it at its limits (qBittorrent)
 	peers: int = 0
 	seeders: int = 0  # connected peers that have the whole torrent
@@ -346,6 +347,8 @@ class TorrentClient(ABC):
 	# hides the buttons that would use it
 	supports_alt_speed = True  # Clients without a turtle mode set this to False
 	supports_rename = True  # Clients that cannot rename the content on disk
+	# The files of a torrent are listed without the folder they are in, which has the name of the torrent (Download Station)
+	files_under_title = False
 	supports_verify = True  # Clients that cannot recheck the downloaded data
 	supports_categories = False  # Clients with categories/labels bound to a save path
 	supports_ratio_limit = True  # Clients that cannot set the ratio limit of a single torrent, nor the global one

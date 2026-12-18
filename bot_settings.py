@@ -27,6 +27,11 @@ DEFAULTS = {
 	"auto_rename_files": False,  # Only used when auto_rename is enabled
 	"auto_rename_external": False,  # Only used when auto_rename is enabled
 	"auto_replace": False,  # Only used when auto_rename is enabled: on completion, replaces the torrent holding its name
+	# The switch of the replacement, by name or by hand: off, it is neither offered nor done, and what was scheduled waits
+	"replace_enabled": True,
+	# Days a torrent has to have seeded before another one replaces it, 0 for
+	# none: until then the replacement is scheduled, see pending_replaces.py
+	"replace_min_seed_days": 0,
 	"auto_move_series": False,  # Episodes added without asking go straight to the folder of their series
 	"auto_move_series_external": False,  # Only used when auto_move_series is enabled
 	# Only used when auto_move_series is enabled: a series with no folder yet

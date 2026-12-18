@@ -9,6 +9,9 @@ deletes torrents):
 	TCB_LIVE_QBITTORRENT=127.0.0.1:8080:<user>:<password>
 	TCB_LIVE_DATA=<dir holding BigReview/big.bin>  (optional: the recheck checks)
 	TCB_LIVE_DATA_DIR=<that same folder as the manager sees it> (default /downloads)
+	TCB_LIVE_WRITE=<a folder this test can write to, which the manager sees as
+		TCB_LIVE_DATA_DIR> (optional: the replacement checks, which need
+		torrents that are complete and seeding)
 
 The bot is loaded like in test_callbacks.py but with the real client, and a
 fake Telegram that records what would be sent. What is checked is what only a
@@ -64,10 +67,19 @@ def bencode(value):
 	return b"d" + b"".join(bencode(key) + bencode(value[key]) for key in sorted(value)) + b"e"
 
 
-def make_torrent(name, files, piece=16384, seed=1):
-	"""(data of a .torrent, its info hash) for files [(path parts, size)]"""
+def make_torrent(name, files, piece=16384, seed=1, write_to=None):
+	"""(data of a .torrent, its info hash) for files [(path parts, size)].
+	With write_to, its data is written there too: added, it is complete"""
 	rng = random.Random(seed)
-	content = b"".join(rng.randbytes(size) for _, size in files)
+	chunks = [rng.randbytes(size) for _, size in files]
+	content = b"".join(chunks)
+	for (path, _), chunk in zip(files, chunks) if write_to else ():
+		target = os.path.join(write_to, name, *path)
+		os.makedirs(os.path.dirname(target), exist_ok=True)
+		with open(target, "wb") as data_file:
+			data_file.write(chunk)
+		os.chmod(target, 0o666)
+		os.chmod(os.path.dirname(target), 0o777)
 	pieces = b"".join(hashlib.sha1(content[i:i + piece]).digest() for i in range(0, len(content), piece))
 	info = {"name": name, "piece length": piece, "pieces": pieces, "files": [{"path": p, "length": s} for p, s in files]}
 	return bencode({"announce": "http://127.0.0.1:1/announce", "info": info}), hashlib.sha1(bencode(info)).hexdigest()
@@ -190,6 +202,64 @@ def run(label, settings):
 	check(f"[{label}] confirming deletes what was counted", gone, True)
 	check(f"[{label}] and not the torrent added after the confirmation", client.get_torrent(other_hash) is not None, True)
 	client.remove_torrents([other_hash], delete_data=True)
+
+	# A replacement waits until the old torrent has seeded the minimum, and is
+	# then done by the monitor: the old one goes with its data, the new one stays
+	if os.environ.get("TCB_LIVE_WRITE"):
+		written = os.environ["TCB_LIVE_WRITE"]
+		seeding = {}
+		for name, seed in (("Live.Review.Old.Copy.1999.720p", 21), ("Live.Review.New.Copy.1999.1080p", 22)):
+			data, info_hash = make_torrent(name, [([f"{name}.mkv"], 200000)], seed=seed, write_to=written)
+			try:
+				client.remove_torrents([info_hash], delete_data=False)
+				time.sleep(1)
+			except torrent_clients.TorrentClientError:
+				pass
+			client.add_torrent(torrent_data=data, download_dir=data_dir)
+			complete = lambda: (lambda t: t if t and t.is_finished and t.status == TorrentStatus.SEEDING else None)(client.get_torrent(info_hash))
+			if not wait_for(complete, 25):
+				client.verify_torrent(info_hash)
+			seeding[name] = wait_for(complete, 40)
+		old, new = seeding["Live.Review.Old.Copy.1999.720p"], seeding["Live.Review.New.Copy.1999.1080p"]
+		check(f"[{label}] the torrents written to disk are seeding", (bool(old), bool(new)), (True, True))
+		if old and new:
+			check(f"[{label}] the manager tells how long a torrent has been seeding", old.seeding_time >= 0, True)
+			bot.bot_settings.set("replace_min_seed_days", 7)
+			states = bot.poll_torrents(None)
+			# By hand, through the buttons: asked from the screen of the new one, typed, picked and confirmed
+			sent.clear()
+			bot.dispatch_callback(CHAT_ID, 1, 1, bot.build_call("info", new.id, config.FILTER_ALL, 0))
+			bot.dispatch_callback(CHAT_ID, 1, 1, next(c for c in callbacks(sent[-1][1]) if c.startswith("rpAsk|")))
+			bot.handle_text(types.SimpleNamespace(text="old copy", chat=types.SimpleNamespace(id=CHAT_ID, type="private"),
+				from_user=types.SimpleNamespace(id=1), message_thread_id=None, is_topic_message=False, message_id=900,
+				entities=None, caption_entities=None, caption=None, document=None))
+			picks = [c for c in callbacks(sent[-1][1]) if c.startswith("rpPick|")]
+			check(f"[{label}] the search of the manager finds the torrent to replace, and only it", len(picks), 1)
+			bot.dispatch_callback(CHAT_ID, 1, 1, picks[0])
+			bot.dispatch_callback(CHAT_ID, 1, 1, next(c for c in callbacks(sent[-1][1]) if c.startswith("rpOk|")))
+			check(f"[{label}] with a minimum it has not seeded, the replacement is scheduled", (bot.pending_replaces.get(new.id) or {}).get("old"), [old.id])
+			check(f"[{label}] which is told", bot.get_text("REPLACE_SCHEDULED", "", "").split("\n")[0] in sent[-1][0], True)
+			bot.dispatch_callback(CHAT_ID, 1, 1, bot.build_call("info", new.id, config.FILTER_ALL, 0))
+			check(f"[{label}] and stays on the screen of the torrent", bot.get_text("INFO_REPLACES", "", "").split(":")[0] in sent[-1][0], True)
+			states = bot.poll_torrents(states)
+			check(f"[{label}] nothing is deleted while it waits", client.get_torrent(old.id) is not None, True)
+			# The days going by are for test_monitor.py: here the minimum comes down
+			# to what the manager says the old one has seeded, and the monitor finds
+			# it due. Waiting for the time to pass is no test with qBittorrent, which
+			# only tells the seeding time of a torrent anew when something happens to
+			# it (an announce to its tracker, a peer), and nothing does to these
+			bot.bot_settings.set("replace_min_seed_days", client.get_torrent(old.id).seeding_time / 86400)
+			sent.clear()
+			states = bot.poll_torrents(states)
+			check(f"[{label}] once seeded, the monitor replaces it and tells so", [bot.get_text("REPLACE_DUE", "")[:8] in text for text, _ in sent], [True])
+			check(f"[{label}] the old torrent leaves the manager", bool(wait_for(lambda: client.get_torrent(old.id) is None)), True)
+			check(f"[{label}] with its data", bool(wait_for(lambda: not os.path.exists(os.path.join(written, old.name)))), True)
+			kept = client.get_torrent(new.id)
+			check(f"[{label}] the new one stays, with its name and its data",
+				(kept.name if kept else None, os.path.exists(os.path.join(written, new.name))), (new.name, True))
+			check(f"[{label}] and nothing is left scheduled", bot.pending_replaces.entries(), {})
+			client.remove_torrents([new.id], delete_data=True)
+		bot.bot_settings.set("replace_min_seed_days", 0)
 
 	# A recheck of a complete torrent is not announced twice
 	if os.environ.get("TCB_LIVE_DATA"):
