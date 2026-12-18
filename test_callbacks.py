@@ -414,7 +414,7 @@ for label, profile in PROFILES.items():
 					"settings", "toggleSetting", "favDirsMenu", "tplMenu", "trackers", "goto",
 					"categories", "catMenu", "catSet", "folder", "folderManual", "filesAll", "filesAllOk",
 					"ratioMenu", "ratioSet", "globalRatioSet", "reannounce", "massSpeedAsk", "tlAdd", "tlRule", "tlRatio", "tlDel", "tlDelOk",
-					"sort", "sortSet", "filePrio", "folderPrio", "replaceMinAsk", "replaceMinSet"):
+					"sort", "sortSet", "filePrio", "folderPrio", "replaceMinAsk", "replaceMinSet", "speedSet"):
 		check(f"[{label}] the crawler reached the {command} screen", command in reached, True)
 	if profile["files"] is SERIES_FILES:
 		check(f"[{label}] the crawler reached the folder suggestion", "folderAuto" in reached, True)
@@ -554,6 +554,7 @@ check("the torrent folder keeps its index after a season is renamed",
 # Choosing what to download: leaving out and the priority are two things on
 # screen. A whole season left out, then one episode back in
 get_text = bot_module.get_text
+D = bot_module.decimal  # The figures the bot shows, with the decimal separator of its language
 season_paths = sorted(p for p, _, _ in SERIES_FILES if p.startswith(season + "/"))
 all_paths = sorted(p for p, _, _ in SERIES_FILES)
 other_paths = sorted(set(all_paths) - set(season_paths))
@@ -583,7 +584,7 @@ check("a file left out shows no share, it is not going anywhere",
 	any("%" in b.text for row in screen[1].keyboard for b in row if b.callback_data.startswith("file|")), False)
 check("the files left out are marked in the list",
 	all(b.text.startswith("⏭️ ") for row in screen[1].keyboard for b in row if b.callback_data.startswith("file|")), True)
-check("the folder says how much of it is downloaded", get_text("FILES_WANTED", 0, len(season_paths), "0.0B") in screen[0], True)
+check("the folder says how much of it is downloaded", get_text("FILES_WANTED", 0, len(season_paths), D("0.0B")) in screen[0], True)
 screen = press(bot_module.build_call("folderPrio", ctx, folders.index(season), 0))
 check("a folder with nothing downloaded only offers to download all",
 	[t for t in texts(screen) if t not in (get_text("BUTTON_BACK"), get_text("BUTTON_CLOSE"))], [get_text("BUTTON_FOLDER_WANT_ALL")])
@@ -616,7 +617,7 @@ episode = SERIES_FILES.index(next(f for f in SERIES_FILES if f[0] == season_path
 screen = press(bot_module.build_call("file", ctx, folders.index(season), 0, episode))
 check("a file left out says so", get_text("FILE_SKIPPED") in screen[0], True)
 _, episode_size, episode_done = SERIES_FILES[episode]
-check("a file says how much of it is on disk", get_text("FILE_PROGRESS", f"{episode_done / episode_size * 100:.1f}",
+check("a file says how much of it is on disk", get_text("FILE_PROGRESS", D(f"{episode_done / episode_size * 100:.1f}"),
 	bot_module.sizeof_fmt(episode_done), bot_module.sizeof_fmt(episode_size)) in screen[0], True)
 check("and shows no priority", get_text("FILE_PRIORITY", get_text("PRIORITY_NORMAL")) in screen[0], False)
 check("only offering to download it",
@@ -1324,7 +1325,7 @@ seeding = detail_text(ratio_limit=2.0, seeding_time=3 * 3600, seeding_time_limit
 	swarm_seeders=42, swarm_leechers=7, seeders=1, leechers=2, peers=3, private=True,
 	tracker_error="Unregistered <torrent>", added_date=now - 86400, completed_date=now - 3600,
 	last_activity=now - 5400, upload_rate=0)
-check("the ratio carries its limit", f"{get_text('INFO_RATIO')}: 0.5 {get_text('INFO_RATIO_LIMIT', '2')}" in seeding, True)
+check("the ratio carries its limit", f"{get_text('INFO_RATIO')}: {D('0.5')} {get_text('INFO_RATIO_LIMIT', '2')}" in seeding, True)
 check("the seeding line has time, limit and time left",
 	f"{get_text('INFO_SEEDING_TIME')}: 3h 0m {get_text('INFO_SEEDING_TIME_LIMIT', '7d 0h')} {get_text('INFO_SEEDING_LEFT', '2h 0m')}" in seeding, True)
 check("the peers line has the whole swarm", get_text("INFO_PEERS_DETAIL_SWARM", 1, 42, 2, 7) in seeding, True)
@@ -1342,7 +1343,7 @@ check("the peers line falls back to the connected ones", get_text("INFO_PEERS_DE
 
 downloading = detail_text(status=TorrentStatus.DOWNLOADING, progress=40.0, availability=0.857, eta=600,
 	seeding_time=0, download_rate=100, last_activity=now - 5400, swarm_seeders=0, swarm_leechers=-1, seeders=1)
-check("the progress carries the availability", get_text("INFO_AVAILABILITY", "0.86") in downloading, True)
+check("the progress carries the availability", get_text("INFO_AVAILABILITY", D("0.86")) in downloading, True)
 check("a transferring torrent is not idle", get_text("INFO_IDLE", "1h 30m") in downloading, False)
 check("no seeding line before it seeds", get_text("INFO_SEEDING_TIME") in downloading, False)
 check("the download eta stays", f"{get_text('INFO_ETA')}: 10m" in downloading, True)
@@ -1372,13 +1373,13 @@ check("only one option is marked", sum(label.startswith("✅") for label in butt
 text, markup = ratio_screen(ratio_limit=-1, ratio_limit_mode="none")
 check("no limit reads as such", get_text("RATIO_LIMIT_NOW", get_text("NO_LIMIT")) in text, True)
 check("and its option is marked", "✅ " + get_text("BUTTON_RATIO_NONE") in labelled(markup), True)
-check("a preset is marked", "✅ 0.5" in labelled(ratio_screen(ratio_limit=0.5, ratio_limit_mode="torrent")[1]), True)
+check("a preset is marked", "✅ " + D("0.5") in labelled(ratio_screen(ratio_limit=0.5, ratio_limit_mode="torrent")[1]), True)
 check("any other value is marked on the typed option",
-	"✅ " + get_text("BUTTON_RATIO_CUSTOM") + " (1.5)" in labelled(ratio_screen(ratio_limit=1.5, ratio_limit_mode="torrent")[1]), True)
+	"✅ " + get_text("BUTTON_RATIO_CUSTOM") + f" ({D('1.5')})" in labelled(ratio_screen(ratio_limit=1.5, ratio_limit_mode="torrent")[1]), True)
 check("an unknown mode marks nothing", sum(label.startswith("✅") for label in labelled(ratio_screen(ratio_limit_mode="")[1])), 0)
 
 screen = press(ratio_button)
-for label, expected in ((get_text("BUTTON_RATIO_NONE"), -1), ("0.5", 0.5), ("2", 2.0), (get_text("BUTTON_RATIO_GLOBAL"), None)):
+for label, expected in ((get_text("BUTTON_RATIO_NONE"), -1), (D("0.5"), 0.5), ("2", 2.0), (get_text("BUTTON_RATIO_GLOBAL"), None)):
 	CALLS.clear()
 	press(labelled(screen[1])[label])
 	check(f"the {label} option sets the limit", CALLS, [("set_ratio_limit", [TORRENT_ID], expected)])
@@ -1395,7 +1396,7 @@ def get_with_limit(torrent_id):
 	return torrent
 bot_module.client.get_torrent = get_with_limit
 bot_module.client.set_ratio_limit = lambda ids, limit: chosen.update(limit=limit)
-for label, marked in (("0.5", "✅ 0.5"), (get_text("BUTTON_RATIO_NONE"), "✅ " + get_text("BUTTON_RATIO_NONE")),
+for label, marked in ((D("0.5"), "✅ " + D("0.5")), (get_text("BUTTON_RATIO_NONE"), "✅ " + get_text("BUTTON_RATIO_NONE")),
 					(get_text("BUTTON_RATIO_GLOBAL"), "✅ " + get_text("BUTTON_RATIO_GLOBAL"))):
 	screen = press(labelled(screen[1]).get(label) or labelled(screen[1])["✅ " + label])
 	check(f"pressing {label} moves the mark to it", marked in labelled(screen[1]), True)
@@ -1419,7 +1420,7 @@ message = type("M", (), {"chat": type("C", (), {"id": CHAT_ID})(), "message_thre
 bot_module.handle_pending_input(message, pending)
 check("a typed ratio is set", CALLS, [("set_ratio_limit", [TORRENT_ID], 0.75)])
 check("and confirmed on top of the ratio screen", EDITS[-1][0].startswith(
-	get_text("RATIO_SET_OK", html.escape(fake_torrent().name), "0.75") + "\n\n" + get_text("LIMITS_TITLE", html.escape(fake_torrent().name))), True)
+	get_text("RATIO_SET_OK", html.escape(fake_torrent().name), D("0.75")) + "\n\n" + get_text("LIMITS_TITLE", html.escape(fake_torrent().name))), True)
 check("which keeps its buttons", bot_module.build_call("info", TORRENT_ID, config.FILTER_ALL, 0) in labelled(EDITS[-1][1]).values(), True)
 
 # The speed of a single torrent, typed, back on the limits screen
@@ -1497,7 +1498,7 @@ check("and the speed of each one, for the torrents counted on the screen",
 	[(c or "").split("|")[0] + "|" + (c or "").split("|")[-1] for c in speed_asks], ["massSpeedAsk|down", "massSpeedAsk|up"])
 check("the limits of all carry what they counted, not the filter", all(c.split("|")[1].startswith("m") for c in speed_asks), True)
 check("back goes to the list", labelled(screen[1]).get(get_text("BUTTON_BACK")), bot_module.build_call("list", config.FILTER_ALL, 0))
-for label, expected, said in ((get_text("BUTTON_RATIO_NONE"), -1, get_text("NO_LIMIT")), ("0.5", 0.5, "0.5"),
+for label, expected, said in ((get_text("BUTTON_RATIO_NONE"), -1, get_text("NO_LIMIT")), (D("0.5"), 0.5, D("0.5")),
 							(get_text("BUTTON_RATIO_GLOBAL"), None, get_text("BUTTON_RATIO_GLOBAL"))):
 	CALLS.clear()
 	done = press(labelled(screen[1])[label])
@@ -1512,7 +1513,7 @@ CALLS.clear()
 message.text = "1,5"
 bot_module.handle_pending_input(message, pending)
 check("a typed ratio is set on all of them", CALLS, [("set_ratio_limit", TORRENT_IDS, 1.5)])
-check("and confirmed", EDITS[-1][0].split("\n")[0], get_text("MASS_DONE_RATIO", len(TORRENT_IDS), "1.5"))
+check("and confirmed", EDITS[-1][0].split("\n")[0], get_text("MASS_DONE_RATIO", len(TORRENT_IDS), D("1.5")))
 for direction, done_key, typed, said in (("down", "MASS_DONE_DOWN", "300", "300 KB/s"), ("up", "MASS_DONE_UP", "0", get_text("NO_LIMIT"))):
 	bot_module.pending_inputs.clear()
 	press(speed_asks[0 if direction == "down" else 1])
@@ -1560,7 +1561,7 @@ check("it says the limit in force", get_text("RATIO_LIMIT_NOW", "2") in screen[0
 check("its preset is marked", "✅ 2" in labelled(screen[1]), True)
 check("there is no manager's option inside the manager", any(get_text("BUTTON_RATIO_GLOBAL") in label for label in labelled(screen[1])), False)
 check("only Deluge warns that it only applies to new torrents", get_text("SETTINGS_RATIO_ONLY_NEW") in screen[0], False)
-for label, expected, marked in ((get_text("BUTTON_RATIO_NONE"), -1, "✅ " + get_text("BUTTON_RATIO_NONE")), ("0.5", 0.5, "✅ 0.5")):
+for label, expected, marked in ((get_text("BUTTON_RATIO_NONE"), -1, "✅ " + get_text("BUTTON_RATIO_NONE")), (D("0.5"), 0.5, "✅ " + D("0.5"))):
 	CALLS.clear()
 	screen = press(labelled(screen[1])[label])
 	check(f"the manager's {label} is set", CALLS, [("set_global_ratio_limit", expected)])
@@ -1580,7 +1581,7 @@ bot_module.handle_pending_input(message, pending)
 check("a typed global ratio is set", CALLS, [("set_global_ratio_limit", 3.5)])
 check("and its screen comes back confirmed",
 	EDITS[-1][0].startswith(f"{get_text('SETTINGS_UPDATED')}\n\n{get_text('SETTINGS_RATIO_TITLE')}"), True)
-check("with the typed value marked", "✅ " + get_text("BUTTON_RATIO_CUSTOM") + " (3.5)" in labelled(EDITS[-1][1]), True)
+check("with the typed value marked", "✅ " + get_text("BUTTON_RATIO_CUSTOM") + f" ({D('3.5')})" in labelled(EDITS[-1][1]), True)
 bot_module.client.ratio_limit_copied_on_add = True
 check("Deluge warns that it only applies to new torrents", get_text("SETTINGS_RATIO_ONLY_NEW") in bot_module.build_settings("ratio")[0], True)
 del bot_module.client.ratio_limit_copied_on_add

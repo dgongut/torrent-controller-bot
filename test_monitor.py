@@ -1879,7 +1879,7 @@ check("a minimum that is not a number is none", bot.replace_min_days(), 0)
 minimum(-3)
 check("nor is a negative one", bot.replace_min_days(), 0)
 check("one day is told as one", (bot.days_text(1), bot.days_text(7), bot.days_text(0.5)),
-	(bot.get_text("MOVER_DAYS_ONE"), bot.get_text("MOVER_DAYS_MANY", "7"), bot.get_text("MOVER_DAYS_MANY", "0,5" if bot.LANGUAGE.lower() == "es" else "0.5")))
+	(bot.get_text("MOVER_DAYS_ONE"), bot.get_text("MOVER_DAYS_MANY", "7"), bot.get_text("MOVER_DAYS_MANY", bot.decimal("0.5"))))
 
 # Asked: the confirmation says it will not be now, and confirming writes it down
 fresh(auto_rename=True)
@@ -2784,7 +2784,7 @@ def seeding(ratio=0.5, limit=0.5):
 
 
 def ratio_text(torrent):
-	return bot.get_text("NOTIFY_RATIO_REACHED", bot.html.escape(torrent.name), f"{torrent.ratio_limit:g}")
+	return bot.get_text("NOTIFY_RATIO_REACHED", bot.html.escape(torrent.name), bot.decimal(f"{torrent.ratio_limit:g}"))
 
 
 FakeClient.supports_ratio_limit = True
@@ -2914,7 +2914,7 @@ check("a manager that never answers is not asked for ever", (tries, NOTIFIED), (
 
 
 def auto_removed_text(torrent, reason=None):
-	reason = reason or bot.get_text("LIMIT_REACHED_RATIO", f"{torrent.ratio_limit:g}")
+	reason = reason or bot.get_text("LIMIT_REACHED_RATIO", bot.decimal(f"{torrent.ratio_limit:g}"))
 	return bot.get_text("NOTIFY_AUTO_REMOVED", bot.html.escape(torrent.name), reason, bot.html.escape(torrent.download_dir))
 
 
@@ -2957,7 +2957,7 @@ CLIENT.fail_remove = TorrentClientError("busy")
 poll(states)
 CLIENT.fail_remove = None
 check("a removal that fails is told even with the notice off", texts(), [bot.get_text(
-	"NOTIFY_AUTO_REMOVE_FAILED", bot.html.escape(failing.name), bot.get_text("LIMIT_REACHED_RATIO", f"{failing.ratio_limit:g}"), "busy")])
+	"NOTIFY_AUTO_REMOVE_FAILED", bot.html.escape(failing.name), bot.get_text("LIMIT_REACHED_RATIO", bot.decimal(f"{failing.ratio_limit:g}")), "busy")])
 check("and logged", any("Cannot remove" in w for w in WARNINGS), True)
 check("the torrent stays", failing.id in CLIENT.torrents, True)
 

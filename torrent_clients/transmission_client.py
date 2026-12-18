@@ -546,6 +546,12 @@ class TransmissionClient(TorrentClient):
 		except Exception as e:
 			raise TorrentClientError(f"Error setting alternative speed: {e}")
 
+	def set_alt_speed_limit(self, direction, kbps):
+		try:
+			self.client.set_session(**{"alt_speed_down" if direction == "down" else "alt_speed_up": int(kbps)})
+		except Exception as e:
+			raise TorrentClientError(f"Error setting alternative speed limit: {e}")
+
 	def set_speed_limit(self, direction, kbps, enabled):
 		try:
 			kwargs = {}

@@ -856,6 +856,13 @@ class QBittorrentClient(TorrentClient):
 		except TorrentClientError as e:
 			raise TorrentClientError(f"Error setting alternative speed: {e}")
 
+	def set_alt_speed_limit(self, direction, kbps):
+		try:
+			key = "alt_dl_limit" if direction == "down" else "alt_up_limit"
+			self._post("app/setPreferences", data={"json": json.dumps({key: int(kbps) * 1024})})
+		except TorrentClientError as e:
+			raise TorrentClientError(f"Error setting alternative speed limit: {e}")
+
 	def set_speed_limit(self, direction, kbps, enabled):
 		try:
 			if kbps is None:

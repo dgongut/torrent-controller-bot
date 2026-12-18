@@ -20,11 +20,11 @@ Control your torrent client from a single place.
 - ✅ Total size of the torrents in every listing, filter or search
 - ✅ Torrent list with filters (downloading, seeding, paused, completed, with errors...) and pagination, sortable by date, name, size, progress, ratio, speed or last activity
 - ✅ Search torrents by name or by path
-- ✅ Add torrents by sending a `.torrent` file, a magnet link or a URL to a `.torrent` file, choosing the download directory
+- ✅ Add torrents by sending a `.torrent` file, a magnet link or a URL to a `.torrent` file, choosing the download folder
 - ✅ Add queue: when the manager does not answer (busy moving data, restarting...), what you send waits in a queue that survives a restart of the bot and is added on its own as soon as the manager answers
 - ✅ Starts even if the torrent client is not answering yet (for example, when the bot starts before it): the startup message says so, and it connects on its own as soon as the client answers and tells you
 - ✅ Pause, resume, verify, reannounce to the tracker and delete torrents (with or without their data)
-- ✅ Move torrents to another directory with a notice when the move finishes
+- ✅ Move torrents to another folder with a notice when the move finishes
 - ✅ Per torrent limits: up to which ratio each one seeds (the manager's, no limit, 0.5, 1, 2 or any other value) and its download and upload speed, and the manager's own ratio from the settings
 - ✅ Limits per tracker: ratio and speed for every torrent of a tracker, the ones it already has and the ones that arrive later (for example, seed forever on private trackers and just a little on public ones), from the settings or from the filter of that tracker
 - ✅ Renaming with automatic suggestion for movies and series (`The.Matrix.1999.1080p.mkv` → `The Matrix (1999) - 1080p.mkv`)
@@ -34,10 +34,10 @@ Control your torrent client from a single place.
 - ✅ Mass actions over a filter or search: resume, pause, verify, reannounce, delete, move all or set their ratio and speed limits
 - ✅ Filter torrents by tracker and tracker info in each torrent's detail
 - ✅ qBittorrent categories: filter by them, assign them and pick one when adding a torrent
-- ✅ Client settings: turtle mode and upload/download speed limits
+- ✅ Client settings: turtle mode (and its limits) and upload/download speed limits
 - ✅ Notifications for completed downloads, torrent errors, torrents added outside the bot and torrents that stop seeding at their ratio limit, with a button to keep them seeding (can be toggled from the settings)
 - ✅ Remove from the manager the torrents that stop seeding at their limit (ratio or seeding time), leaving the downloaded files untouched, with an optional notice (off by default)
-- ✅ Automatic download without asking for the path, with a configurable directory
+- ✅ Automatic download without asking for the folder, which you can choose
 - ✅ Automatic rename when adding a torrent, optionally including the subfolders and files it contains and the torrents added outside the bot (can be toggled from the settings)
 - ✅ Replace a previous copy: when the name of a download already belongs to another torrent, on completion it offers to delete the old one (with its data), or does it on its own. Also by hand from a torrent's screen, and waiting until it has seeded for some days
 - ✅ Series folder: a new episode is offered (or sent straight, if you turn it on) to the folder where the previous ones already are, and a new series can get a folder of its own
@@ -360,6 +360,18 @@ Since 1.7.0 the bot sends a few anonymous figures once a day to know how many pe
 **How to turn it off:** from `/settings` → *Anonymous statistics*, or with `TELEMETRY=false`. Turning them off also deletes the installation's identifier.
 
 They are on by default. Nothing is sent until the bot has been running for at least 10 minutes. Nothing is sent either if `/config` is not on a volume, because without one every recreate of the container would count as a new installation.
+
+<!-- dockerhub:skip -->
+## Where the image comes from
+
+The image on Docker Hub is not built on anybody's computer: GitHub Actions builds it when the tag of each version is pushed, from the code of that tag, and the log of the build is public ([Actions](https://github.com/dgongut/torrent-controller-bot/actions/workflows/docker-image.yml)). Each image also carries a signed attestation telling which workflow, of which repository, built it from which commit. It can be checked with the [GitHub CLI](https://cli.github.com/):
+
+```
+gh attestation verify oci://docker.io/dgongut/torrent-controller-bot:1.17.0 --owner dgongut
+```
+
+Versions are built this way from 1.17.0 on; the earlier ones were pushed by hand.
+<!-- /dockerhub:skip -->
 
 ## Notes
 > [!NOTE]

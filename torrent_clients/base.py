@@ -524,6 +524,11 @@ class TorrentClient(ABC):
 	def set_alt_speed(self, enabled):
 		pass
 
+	def set_alt_speed_limit(self, direction, kbps):
+		"""Sets the limit the alternative speed mode (turtle) has in a
+		direction, 'down'|'up', in KB/s. Only where supports_alt_speed"""
+		raise TorrentClientError("This manager has no alternative speed mode")
+
 	@abstractmethod
 	def set_speed_limit(self, direction, kbps, enabled):
 		"""direction: 'down'|'up'; kbps: int or None to keep current value"""

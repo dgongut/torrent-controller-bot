@@ -23,7 +23,7 @@ from telebot.types import InlineKeyboardButton
 from telebot.types import InlineKeyboardMarkup
 from logger import debug, error, mask_library_log, mask_tracebacks, warning
 from message_queue import MessageQueue, describe_error
-from name_parser import DEFAULT_MOVIE_TEMPLATE, DEFAULT_SERIES_TEMPLATE, DEFAULT_SEASON_PACK_TEMPLATE, SUBTITLE_EXTENSIONS, TemplateError, VALID_EXTENSIONS, companion_subtitle_name, is_sample_file, series_auto_dir, series_dir_candidates, series_identity, suggest_file_name, suggest_folder_name, suggest_name, validate_template
+from name_parser import FIELD_ALIASES, DEFAULT_MOVIE_TEMPLATE, DEFAULT_SERIES_TEMPLATE, DEFAULT_SEASON_PACK_TEMPLATE, SUBTITLE_EXTENSIONS, TemplateError, VALID_EXTENSIONS, companion_subtitle_name, is_sample_file, series_auto_dir, series_dir_candidates, series_identity, suggest_file_name, suggest_folder_name, suggest_name, validate_template
 from torrent_clients import DuplicateTorrentError, RestartRequiredError, expected_torrent_ids, FILE_HIGH, FILE_LOW, FILE_NORMAL, FILE_SKIP, PermanentTorrentError, RATIO_MODE_GLOBAL, RATIO_MODE_NONE, RATIO_MODE_TORRENT, TorrentClientError, TorrentStatus, client_class, content_root, create_client, LazyClient
 import auto_mover
 from add_queue import AddQueue, MAX_AGE as ADD_QUEUE_MAX_AGE
@@ -33,7 +33,7 @@ import pending_replaces
 import telemetry
 import tracker_limits
 
-VERSION = "1.16.6"
+VERSION = "1.17.0"
 
 if LANGUAGE.lower() not in ("es", "en"):
 	error("LANGUAGE only can be ES/EN")
@@ -201,14 +201,49 @@ FILTER_TO_STATUS = {
 }
 
 
+def decimal(number):
+	"""A number already written, with the decimal separator of the language of
+	the bot: every figure shown goes through here, so 0,5 is never next to 0.5.
+	Not what goes in a button's callback_data or is read back as a number"""
+	return str(number).replace(".", ",") if LANGUAGE.lower() == "es" else str(number)
+
+
 def sizeof_fmt(num, suffix="B"):
 	if num is None or num < 0:
 		return "?"
 	for unit in ("", "Ki", "Mi", "Gi", "Ti", "Pi", "Ei", "Zi"):
 		if abs(num) < 1024.0:
-			return f"{num:3.1f}{unit}{suffix}"
+			return decimal(f"{num:3.1f}{unit}{suffix}")
 		num /= 1024.0
-	return f"{num:.1f}Yi{suffix}"
+	return decimal(f"{num:.1f}Yi{suffix}")
+
+
+def speed_text(kbps):
+	"""A speed limit as it is shown: in MB/s from 1000 KB/s up, which is how
+	it is thought of. Whether the manager counts 1000 or 1024 KB to the MB,
+	the difference is not worth showing 5000 KB/s"""
+	kbps = int(kbps)
+	if kbps < 1000:
+		return f"{kbps} KB/s"
+	return decimal(f"{kbps / 1000:.2f}".rstrip("0").rstrip(".")) + " MB/s"
+
+
+# What may follow a typed speed, and what it is worth in KB/s
+SPEED_UNITS = {unit: 1 for unit in ("", "k", "kb", "kbs", "kb/s", "kib", "kib/s")}
+SPEED_UNITS.update({unit: 1000 for unit in ("m", "mb", "mbs", "mb/s", "mib", "mib/s", "megas")})
+
+
+def parse_speed(text):
+	"""The KB/s of a typed speed limit: a whole number, or one with its unit
+	("5 MB", "1,5 mb/s", "500 kb"). Raises ValueError when it is none: half a
+	KB is not a limit, and a number with decimals and no unit could be either"""
+	match = re.fullmatch(r"(\d{1,9}(?:[.,]\d{1,3})?)\s*([a-z/]*)", text.strip().lower())
+	if not match or match.group(2) not in SPEED_UNITS:
+		raise ValueError(text)
+	kbps = float(match.group(1).replace(",", ".")) * SPEED_UNITS[match.group(2)]
+	if kbps != int(kbps):
+		raise ValueError(text)
+	return int(kbps)
 
 
 def format_eta(seconds):
@@ -762,7 +797,7 @@ def transfer_stats_lines(title, downloaded, uploaded, seconds, starts):
 	lines = ["", get_text(title), get_text("DASHBOARD_STATS_TRANSFER", sizeof_fmt(downloaded), sizeof_fmt(uploaded))]
 	extra = []
 	if downloaded > 0 and uploaded >= 0:
-		extra.append(get_text("DASHBOARD_STATS_RATIO", f"{uploaded / downloaded:.2f}"))
+		extra.append(get_text("DASHBOARD_STATS_RATIO", decimal(f"{uploaded / downloaded:.2f}")))
 	if seconds >= 0:
 		extra.append(get_text("DASHBOARD_STATS_TIME", format_eta(seconds)))
 	if starts > 0:
@@ -1219,18 +1254,18 @@ def build_detail(torrent_id, filter_key, page, refreshing=False):
 	if idle and torrent.last_activity:
 		status_text += f" · {get_text('INFO_IDLE', format_eta(max(int(time.time() - torrent.last_activity), 0)))}"
 	lines.append(status_text)
-	progress_text = f"{get_text('INFO_PROGRESS')}: {torrent.progress:.1f}%"
+	progress_text = f"{get_text('INFO_PROGRESS')}: {decimal(f'{torrent.progress:.1f}')}%"
 	if torrent.status == TorrentStatus.DOWNLOADING and torrent.availability >= 0:
-		progress_text += f" · {get_text('INFO_AVAILABILITY', f'{round(torrent.availability, 2):g}')}"
+		progress_text += f" · {get_text('INFO_AVAILABILITY', decimal(f'{round(torrent.availability, 2):g}'))}"
 	lines.append(progress_text)
 	lines.append(f"{get_text('INFO_SIZE')}: {sizeof_fmt(torrent.total_size)}")
 	down_cap = f" · {get_text('INFO_SPEED_LIMIT', speed_limit_text(torrent.download_limit))}" if torrent.download_limit > 0 else ""
 	up_cap = f" · {get_text('INFO_SPEED_LIMIT', speed_limit_text(torrent.upload_limit))}" if torrent.upload_limit > 0 else ""
 	lines.append(f"{get_text('INFO_DOWNLOADED')}: {sizeof_fmt(torrent.downloaded)} (🔽 {sizeof_fmt(torrent.download_rate)}/s{down_cap})")
 	lines.append(f"{get_text('INFO_UPLOADED')}: {sizeof_fmt(torrent.uploaded)} (🔼 {sizeof_fmt(torrent.upload_rate)}/s{up_cap})")
-	ratio_text = f"{get_text('INFO_RATIO')}: {torrent.ratio}"
+	ratio_text = f"{get_text('INFO_RATIO')}: {decimal(torrent.ratio)}"
 	if torrent.ratio_limit >= 0:
-		ratio_text += f" {get_text('INFO_RATIO_LIMIT', f'{torrent.ratio_limit:g}')}"
+		ratio_text += f" {get_text('INFO_RATIO_LIMIT', decimal(f'{torrent.ratio_limit:g}'))}"
 	lines.append(ratio_text)
 	if torrent.status == TorrentStatus.DOWNLOADING:
 		lines.append(f"{get_text('INFO_ETA')}: {format_eta(torrent.eta)}")
@@ -1945,7 +1980,7 @@ def build_file_detail(torrent, path, size, ctx_id, folder_index, file_page, file
 		lines.append(f"{get_text('INFO_DIR')}: <code>{html.escape(folder)}</code>")
 	lines.append(f"{get_text('INFO_SIZE')}: {sizeof_fmt(size)}")
 	completed = file_completed(torrent, path)
-	lines.append(get_text("FILE_PROGRESS", f"{file_progress(size, completed):.1f}", sizeof_fmt(completed), sizeof_fmt(size)))
+	lines.append(get_text("FILE_PROGRESS", decimal(f"{file_progress(size, completed):.1f}"), sizeof_fmt(completed), sizeof_fmt(size)))
 
 	markup = InlineKeyboardMarkup(row_width=1)
 	if client.file_priority_levels:
@@ -2268,7 +2303,7 @@ MAX_RATIO_LIMIT = 9998  # The highest qBittorrent accepts
 
 def ratio_limit_label(torrent):
 	"""What decides when the torrent stops seeding, in words"""
-	limit = f"{torrent.ratio_limit:g}" if torrent.ratio_limit >= 0 else get_text("NO_LIMIT")
+	limit = decimal(f"{torrent.ratio_limit:g}") if torrent.ratio_limit >= 0 else get_text("NO_LIMIT")
 	if torrent.ratio_limit_mode == RATIO_MODE_GLOBAL:
 		return get_text("RATIO_GLOBAL_VALUE", limit)
 	return limit
@@ -2297,16 +2332,16 @@ def ratio_option_rows(limit, selected, set_call, ask_call, with_global=False):
 	if with_global:
 		first.insert(0, option(get_text("BUTTON_RATIO_GLOBAL"), "g", selected == "g"))
 	custom = selected == "v" and limit not in RATIO_PRESETS
-	custom_text = ("✅ " if custom else "") + get_text("BUTTON_RATIO_CUSTOM") + (f" ({limit:g})" if custom else "")
+	custom_text = ("✅ " if custom else "") + get_text("BUTTON_RATIO_CUSTOM") + (f" ({decimal(f'{limit:g}')})" if custom else "")
 	return [
 		first,
-		[option(f"{preset:g}", f"{preset:g}", selected == "v" and limit == preset) for preset in RATIO_PRESETS],
+		[option(decimal(f"{preset:g}"), f"{preset:g}", selected == "v" and limit == preset) for preset in RATIO_PRESETS],
 		[InlineKeyboardButton(custom_text, callback_data=ask_call)],
 	]
 
 
 def speed_limit_text(kbps):
-	return f"{kbps} KB/s" if kbps > 0 else get_text("NO_LIMIT")
+	return speed_text(kbps) if kbps > 0 else get_text("NO_LIMIT")
 
 
 def build_ratio_screen(torrent, filter_key, page):
@@ -2316,7 +2351,7 @@ def build_ratio_screen(torrent, filter_key, page):
 	nav_ctx = new_nav_context(torrent.id, filter_key, page)
 	markup = InlineKeyboardMarkup()
 	if client.supports_ratio_limit:
-		lines.append(f"{get_text('INFO_RATIO')}: {torrent.ratio}")
+		lines.append(f"{get_text('INFO_RATIO')}: {decimal(torrent.ratio)}")
 		lines.append(get_text("RATIO_LIMIT_NOW", ratio_limit_label(torrent)))
 	if client.supports_torrent_speed_limit:
 		lines.append(get_text("LIMITS_DOWN", speed_limit_text(torrent.download_limit)))
@@ -2358,14 +2393,14 @@ def tracker_limits_supported():
 def tracker_rule_ratio_label(ratio):
 	if ratio is None:
 		return get_text("BUTTON_RATIO_GLOBAL")
-	return f"{ratio:g}" if ratio >= 0 else get_text("NO_LIMIT")
+	return decimal(f"{ratio:g}") if ratio >= 0 else get_text("NO_LIMIT")
 
 
 def tracker_rule_summary(rule):
 	"""The values of a rule in a few characters, for its button"""
 	parts = []
 	if client.supports_ratio_limit and rule["ratio"] is not None:
-		parts.append(f"⚖️ {rule['ratio']:g}" if rule["ratio"] >= 0 else "⚖️ ♾️")
+		parts.append("⚖️ " + decimal(f"{rule['ratio']:g}") if rule["ratio"] >= 0 else "⚖️ ♾️")
 	if client.supports_torrent_speed_limit and rule["down"] > 0:
 		parts.append(f"🔽 {rule['down']}")
 	if client.supports_torrent_speed_limit and rule["up"] > 0:
@@ -3340,7 +3375,7 @@ def toggle_button(setting_key, text_key, prefix=""):
 
 
 def limit_text(value, enabled):
-	return f"{value} KB/s" if enabled else get_text("NO_LIMIT")
+	return speed_text(value) if enabled else get_text("NO_LIMIT")
 
 
 def speed_label(settings):
@@ -3351,6 +3386,23 @@ def speed_label(settings):
 		return get_text("NO_LIMIT")
 	return get_text("SPEED_VALUE_LIMITS", limit_text(settings["speed_limit_down"], settings["speed_limit_down_enabled"]),
 					limit_text(settings["speed_limit_up"], settings["speed_limit_up_enabled"]))
+
+
+def limits_row_label(settings):
+	"""The limits in force in one line of the main screen: only the ones there are"""
+	parts = []
+	if client.supports_alt_speed and settings["alt_speed_enabled"]:
+		parts.append(get_text("SPEED_VALUE_ALT"))
+	else:
+		parts += [f"{arrow} {limit_text(settings[f'speed_limit_{direction}'], True)}" for direction, arrow in (("down", "🔽"), ("up", "🔼"))
+				if settings[f"speed_limit_{direction}_enabled"]]
+	if client.supports_ratio_limit:
+		ratio = client.get_global_ratio_limit()
+		if ratio >= 0:
+			parts.append(f"⚖️ {decimal(f'{ratio:g}')}")
+	if tracker_limits_supported() and tracker_limits.rules():
+		parts.append(f"📌 {len(tracker_limits.rules())}")
+	return " · ".join(parts) if parts else get_text("LIMITS_ROW_NONE")
 
 
 def on_off(value):
@@ -3364,7 +3416,7 @@ def build_settings_main():
 	def row(text, call):
 		markup.add(InlineKeyboardButton(text, callback_data=call))
 
-	row(get_text("SETTINGS_ROW_LIMITS"), settings_call("limits"))
+	row(get_text("SETTINGS_ROW_LIMITS", limits_row_label(settings)), settings_call("limits"))
 	notices = available_notices()
 	enabled_notices = sum(1 for key in notices if bot_settings.get(key))
 	row(get_text("SETTINGS_ROW_NOTIFY", enabled_notices, len(notices)), settings_call("notify"))
@@ -3400,28 +3452,92 @@ def build_settings_limits():
 	return "\n".join(lines), settings_nav(markup)
 
 
+SPEED_PRESETS = (500, 1000, 5000)  # KB/s (shown as 500 KB/s, 1 MB/s and 5 MB/s) offered with a button for each limit of the manager
+TURTLE_PRESETS = (50, 100, 500)  # ...and for the ones of the turtle mode, which is there to go slower
+
+
 def build_settings_speed():
+	"""The speed of the manager: the turtle mode and the limit of each
+	direction, every button telling what there is. Each limit opens its own
+	screen, like the ratio does"""
 	settings = client.get_settings()
-	lines = [get_text("SETTINGS_SPEED_TITLE"), "", get_text("SETTINGS_SPEED_HELP"), ""]
-	if client.supports_alt_speed:
-		lines.append(get_text("SETTINGS_ALT_SPEED", get_text("ENABLED") if settings["alt_speed_enabled"] else get_text("DISABLED"),
-							settings["alt_speed_down"], settings["alt_speed_up"]))
-	lines.append(get_text("SETTINGS_DOWN_LIMIT", limit_text(settings["speed_limit_down"], settings["speed_limit_down_enabled"])))
-	lines.append(get_text("SETTINGS_UP_LIMIT", limit_text(settings["speed_limit_up"], settings["speed_limit_up_enabled"])))
+	lines = [get_text("SETTINGS_SPEED_TITLE"), "", get_text("SETTINGS_SPEED_HELP")]
 	markup = InlineKeyboardMarkup(row_width=1)
 	if client.supports_alt_speed:
-		markup.add(InlineKeyboardButton(get_text("BUTTON_TOGGLE_ALT_SPEED"), callback_data=build_call("toggleAltSpeed")))
-	markup.add(InlineKeyboardButton(get_text("BUTTON_TOGGLE_DOWN_LIMIT"), callback_data=build_call("toggleDownLimit")))
-	markup.add(InlineKeyboardButton(get_text("BUTTON_TOGGLE_UP_LIMIT"), callback_data=build_call("toggleUpLimit")))
-	markup.row(
-		InlineKeyboardButton(get_text("BUTTON_SET_DOWN_LIMIT"), callback_data=build_call("setDownLimit")),
-		InlineKeyboardButton(get_text("BUTTON_SET_UP_LIMIT"), callback_data=build_call("setUpLimit")),
-	)
+		turtle = settings["alt_speed_enabled"]
+		lines += ["", get_text("SETTINGS_ALT_SPEED", get_text("ENABLED") if turtle else get_text("DISABLED"),
+							speed_text(settings["alt_speed_down"]), speed_text(settings["alt_speed_up"]))]
+		markup.add(InlineKeyboardButton(f"{on_off(turtle)} {get_text('BUTTON_TOGGLE_ALT_SPEED')}", callback_data=build_call("toggleAltSpeed")))
+		if turtle:
+			# The limits in force are the ones seen and changed: with the
+			# turtle on, its own. The usual ones are told, they come back with it off
+			usual = get_text("SPEED_VALUE_LIMITS", limit_text(settings["speed_limit_down"], settings["speed_limit_down_enabled"]),
+							limit_text(settings["speed_limit_up"], settings["speed_limit_up_enabled"]))
+			lines.append(get_text("SETTINGS_ALT_SPEED_RULES", usual))
+			markup.add(InlineKeyboardButton(get_text("SETTINGS_TURTLE_DOWN_LIMIT", limit_text(settings["alt_speed_down"], True)),
+											callback_data=settings_call("turtleDown")))
+			markup.add(InlineKeyboardButton(get_text("SETTINGS_TURTLE_UP_LIMIT", limit_text(settings["alt_speed_up"], True)),
+											callback_data=settings_call("turtleUp")))
+			return "\n".join(lines), settings_nav(markup, back=settings_call("limits"))
+		lines.append(get_text("SETTINGS_ALT_SPEED_HINT"))
+	markup.add(InlineKeyboardButton(get_text("SETTINGS_DOWN_LIMIT", limit_text(settings["speed_limit_down"], settings["speed_limit_down_enabled"])),
+									callback_data=settings_call("speedDown")))
+	markup.add(InlineKeyboardButton(get_text("SETTINGS_UP_LIMIT", limit_text(settings["speed_limit_up"], settings["speed_limit_up_enabled"])),
+									callback_data=settings_call("speedUp")))
 	return "\n".join(lines), settings_nav(markup, back=settings_call("limits"))
 
 
+def build_settings_turtle_limit(direction):
+	"""One limit of the turtle mode: the usual low ones, the one it has, or
+	one typed. Never none: the mode is there to go slower, and what no limit
+	means for it is not the same in every manager"""
+	settings = client.get_settings()
+	down = direction == "down"
+	value = int(settings["alt_speed_down" if down else "alt_speed_up"] or 0)
+	lines = [get_text("SETTINGS_TURTLE_DOWN_TITLE" if down else "SETTINGS_TURTLE_UP_TITLE"), "",
+			get_text("SETTINGS_TURTLE_DOWN_HELP" if down else "SETTINGS_TURTLE_UP_HELP"), "",
+			get_text("RATIO_LIMIT_NOW", limit_text(value, True))]
+	if not settings["alt_speed_enabled"]:
+		lines.append(get_text("SETTINGS_TURTLE_OFF_NOTE"))
+	offered = sorted(set(TURTLE_PRESETS) | ({value} if value > 0 else set()))
+	markup = InlineKeyboardMarkup()
+	per_row = 3 if len(offered) <= 3 else 2
+	for start in range(0, len(offered), per_row):
+		markup.row(*[InlineKeyboardButton(("✅ " if kbps == value else "") + limit_text(kbps, True),
+										callback_data=build_call("speedSet", "tdown" if down else "tup", kbps)) for kbps in offered[start:start + per_row]])
+	markup.row(InlineKeyboardButton(get_text("BUTTON_RATIO_CUSTOM"), callback_data=build_call("setTurtleLimit", direction)))
+	return "\n".join(lines), settings_nav(markup, back=settings_call("speed"))
+
+
+def build_settings_speed_limit(direction):
+	"""One speed limit of the manager: none, the usual ones, the last one it
+	had (managers forget a limit that is turned off) or one typed"""
+	settings = client.get_settings()
+	enabled = settings[f"speed_limit_{direction}_enabled"]
+	value = settings[f"speed_limit_{direction}"] if enabled else 0
+	down = direction == "down"
+	lines = [get_text("SETTINGS_SPEED_DOWN_TITLE" if down else "SETTINGS_SPEED_UP_TITLE"), "",
+			get_text("SETTINGS_SPEED_DOWN_HELP" if down else "SETTINGS_SPEED_UP_HELP"), "",
+			get_text("RATIO_LIMIT_NOW", limit_text(value, enabled))]
+	if client.supports_alt_speed and settings["alt_speed_enabled"]:
+		lines.append(get_text("SETTINGS_ALT_SPEED_OVERRIDES"))
+
+	def option(text, kbps, chosen):
+		return InlineKeyboardButton(("✅ " if chosen else "") + text, callback_data=build_call("speedSet", direction, kbps))
+
+	known = settings[f"speed_limit_{direction}"] or saved_speed_limit(direction)
+	offered = sorted(set(SPEED_PRESETS) | ({int(known)} if known and known > 0 else set()))
+	markup = InlineKeyboardMarkup()
+	markup.row(option(get_text("BUTTON_RATIO_NONE"), 0, not enabled))
+	per_row = 3 if len(offered) <= 3 else 2
+	for start in range(0, len(offered), per_row):
+		markup.row(*[option(limit_text(kbps, True), kbps, enabled and value == kbps) for kbps in offered[start:start + per_row]])
+	markup.row(InlineKeyboardButton(get_text("BUTTON_RATIO_CUSTOM"), callback_data=build_call("setDownLimit" if down else "setUpLimit")))
+	return "\n".join(lines), settings_nav(markup, back=settings_call("speed"))
+
+
 def global_ratio_label(limit):
-	return f"{limit:g}" if limit >= 0 else get_text("NO_LIMIT")
+	return decimal(f"{limit:g}") if limit >= 0 else get_text("NO_LIMIT")
 
 
 def build_settings_ratio():
@@ -3743,7 +3859,7 @@ def mover_count(count):
 
 def mover_days():
 	days = mover_number("auto_mover_min_days")
-	return get_text("MOVER_DAYS_ONE") if days == 1 else get_text("MOVER_DAYS_MANY", f"{days:g}")
+	return days_text(days)
 
 
 def mover_listing(torrents, rule=None, reasons=None):
@@ -4187,12 +4303,19 @@ def build_settings_mover():
 	if enabled or (configured and (free >= 0 or not asked)):
 		markup.add(toggle_button("auto_mover", "BUTTON_SETTING_AUTO_MOVER"))
 
-	def ask(field, text_key):
-		return InlineKeyboardButton(get_text(text_key), callback_data=build_call("moverAsk", field))
+	# One per row, each telling what it has: none has to be pressed to know
+	def ask(field, text_key, value):
+		return InlineKeyboardButton(get_text(text_key, value), callback_data=build_call("moverAsk", field))
 
-	markup.row(ask("source", "BUTTON_MOVER_SOURCE"), ask("target", "BUTTON_MOVER_TARGET"))
-	markup.row(ask("min", "BUTTON_MOVER_MIN_FREE"), ask("wanted", "BUTTON_MOVER_WANTED_FREE"))
-	markup.add(ask("days", "BUTTON_MOVER_DAYS"))
+	def folder(directory):
+		return truncate_dir(directory, 28) if directory else get_text("BUTTON_MOVER_NOT_SET")
+
+	markup.add(ask("source", "BUTTON_MOVER_SOURCE", folder(rule["source"])))
+	markup.add(ask("target", "BUTTON_MOVER_TARGET", folder(rule["target"])))
+	markup.add(ask("min", "BUTTON_MOVER_MIN_FREE", sizeof_fmt(rule["min_free"])))
+	markup.add(ask("wanted", "BUTTON_MOVER_WANTED_FREE", sizeof_fmt(rule["wanted_free"])))
+	markup.add(ask("days", "BUTTON_MOVER_DAYS", mover_days()) if rule["min_seconds"]
+			else InlineKeyboardButton(get_text("BUTTON_MOVER_DAYS_ANY"), callback_data=build_call("moverAsk", "days")))
 	if configured:
 		markup.add(InlineKeyboardButton(get_text("BUTTON_MOVER_PREVIEW"), callback_data=build_call("moverPreview")))
 	return "\n".join(lines), settings_nav(markup)
@@ -4326,6 +4449,10 @@ SETTINGS_SCREENS = {
 	"main": build_settings_main,
 	"limits": build_settings_limits,
 	"speed": build_settings_speed,
+	"speedDown": lambda: build_settings_speed_limit("down"),
+	"speedUp": lambda: build_settings_speed_limit("up"),
+	"turtleDown": lambda: build_settings_turtle_limit("down"),
+	"turtleUp": lambda: build_settings_turtle_limit("up"),
 	"ratio": build_settings_ratio,
 	"notify": build_settings_notify,
 	"add": build_settings_add,
@@ -4340,6 +4467,8 @@ SETTINGS_SCREENS = {
 def build_settings(screen="main"):
 	"""(text, markup) of a settings screen; an unknown one is the main screen.
 	The rename screen does not exist for a manager that cannot rename"""
+	if screen in ("turtleDown", "turtleUp") and not client.supports_alt_speed:
+		screen = "speed"
 	if ((screen == "rename" and not client.supports_rename) or (screen == "ratio" and not client.supports_ratio_limit)
 			or (screen == "tlimits" and not tracker_limits_supported())):
 		screen = "main"
@@ -4564,10 +4693,29 @@ TEMPLATE_EXAMPLE_SERIES = "Breaking.Bad.2008.S01E03.720p.HDR.Castellano.HDTV.DD+
 TEMPLATE_EXAMPLE_SEASON = "Breaking.Bad.2008.S02.1080p.HDR.Castellano.WEB-DL.DD+5.1.H.264-NTb.mkv"
 
 
+def localized_template(template):
+	"""The template with its fields named as the help of the bot names them.
+	The default templates are written with the English names and a typed one
+	as it was typed, any of the names a field goes by: shown next to a help
+	that lists other names, nobody knows which ones to write"""
+	shown_as = {}
+	for name in re.findall(r"\{([^{}\[\].]+)\}", get_text("TPL_FIELDS_HELP")):
+		if name in FIELD_ALIASES:
+			shown_as.setdefault(FIELD_ALIASES[name], name)
+
+	def rename(match):
+		name = shown_as.get(FIELD_ALIASES.get(match.group(1).strip().lower()))
+		if not name:
+			return match.group(0)
+		return "{" + name + (f".{match.group(2)}" if match.group(2) else "") + "}"
+
+	return re.sub(r"\{([^{}\[\].]+?)(?:\.(\d+))?\}", rename, template)
+
+
 def render_templates_menu(chat_id, message_id):
-	template_movie = bot_settings.get("template_movie") or DEFAULT_MOVIE_TEMPLATE
-	template_series = bot_settings.get("template_series") or DEFAULT_SERIES_TEMPLATE
-	template_season = bot_settings.get("template_season") or DEFAULT_SEASON_PACK_TEMPLATE
+	template_movie = localized_template(bot_settings.get("template_movie") or DEFAULT_MOVIE_TEMPLATE)
+	template_series = localized_template(bot_settings.get("template_series") or DEFAULT_SERIES_TEMPLATE)
+	template_season = localized_template(bot_settings.get("template_season") or DEFAULT_SEASON_PACK_TEMPLATE)
 	lines = [
 		get_text("TPL_TITLE"),
 		"",
@@ -5007,8 +5155,7 @@ REPLACE_MIN_DAYS_MAX = 3650  # No tracker asks for more, and a number typed with
 
 
 def days_text(days):
-	number = f"{days:g}".replace(".", ",") if LANGUAGE.lower() == "es" else f"{days:g}"
-	return get_text("MOVER_DAYS_ONE") if days == 1 else get_text("MOVER_DAYS_MANY", number)
+	return get_text("MOVER_DAYS_ONE") if days == 1 else get_text("MOVER_DAYS_MANY", decimal(f"{days:g}"))
 
 
 def replace_min_days():
@@ -5577,7 +5724,7 @@ def seeding_limit_reached(torrent):
 	(kind, text telling it), or None when it reached none: someone paused it.
 	Ratio, and seeding time where the manager has it (only qBittorrent)"""
 	if torrent.ratio_limit >= 0 and torrent.ratio + 0.005 >= torrent.ratio_limit:
-		return "ratio", get_text("LIMIT_REACHED_RATIO", f"{torrent.ratio_limit:g}")
+		return "ratio", get_text("LIMIT_REACHED_RATIO", decimal(f"{torrent.ratio_limit:g}"))
 	if torrent.seeding_time_limit > 0 and torrent.seeding_time >= torrent.seeding_time_limit:
 		return "seeding time", get_text("LIMIT_REACHED_TIME", format_eta(torrent.seeding_time_limit))
 	return None
@@ -5613,7 +5760,7 @@ def handle_seeding_stopped(torrent_id):
 		InlineKeyboardButton(get_text("BUTTON_KEEP_SEEDING"), callback_data=build_call("keepSeeding", torrent.id)),
 		InlineKeyboardButton(get_text("BUTTON_CLOSE"), callback_data=build_call("cerrar")),
 	)
-	notify(get_text("NOTIFY_RATIO_REACHED", html.escape(torrent.name), f"{torrent.ratio_limit:g}"), reply_markup=markup)
+	notify(get_text("NOTIFY_RATIO_REACHED", html.escape(torrent.name), decimal(f"{torrent.ratio_limit:g}")), reply_markup=markup)
 
 
 def remove_at_limit(torrent, kind, reason):
@@ -6495,7 +6642,7 @@ def build_mass_limits(mass_ctx, filter_key, count, done=None):
 def mass_ratio_label(limit):
 	if limit is None:
 		return get_text("BUTTON_RATIO_GLOBAL")
-	return f"{limit:g}" if limit >= 0 else get_text("NO_LIMIT")
+	return decimal(f"{limit:g}") if limit >= 0 else get_text("NO_LIMIT")
 
 
 def do_mass_action(chat_id, message_id, action, mass_ctx, extra=None):
@@ -6838,11 +6985,9 @@ def handle_pending_input(message, pending):
 			do_mass_action(chat_id, sent.message_id, "ratio", pending["mass_ctx"], f"{limit:g}")
 	elif action == "massSpeed":
 		try:
-			kbps = int(text)
-			if kbps < 0:
-				raise ValueError()
+			kbps = parse_speed(text)
 		except ValueError:
-			send_message(chat_id, get_text("INVALID_NUMBER"), reply_markup=back_markup, thread_id=thread_id)
+			send_message(chat_id, get_text("INVALID_SPEED"), reply_markup=back_markup, thread_id=thread_id)
 			return
 		sent = send_message(chat_id, "⏳", thread_id=thread_id)
 		if sent:
@@ -6857,16 +7002,14 @@ def handle_pending_input(message, pending):
 		try:
 			client.set_ratio_limit([pending["torrent_id"]], limit)
 			keep_hand_limit(pending["torrent_id"], ["ratio"])
-			send_limits_screen(chat_id, thread_id, pending, get_text("RATIO_SET_OK", html.escape(pending.get("name", "")), f"{limit:g}"), back_markup)
+			send_limits_screen(chat_id, thread_id, pending, get_text("RATIO_SET_OK", html.escape(pending.get("name", "")), decimal(f"{limit:g}")), back_markup)
 		except TorrentClientError as e:
 			send_message(chat_id, get_text("ERROR_GENERIC", html.escape(str(e))), reply_markup=back_markup, thread_id=thread_id)
 	elif action == "torrentSpeed":
 		try:
-			kbps = int(text)
-			if kbps < 0:
-				raise ValueError()
+			kbps = parse_speed(text)
 		except ValueError:
-			send_message(chat_id, get_text("INVALID_NUMBER"), reply_markup=back_markup, thread_id=thread_id)
+			send_message(chat_id, get_text("INVALID_SPEED"), reply_markup=back_markup, thread_id=thread_id)
 			return
 		try:
 			client.set_torrent_speed_limit([pending["torrent_id"]], pending["direction"], kbps)
@@ -6886,11 +7029,9 @@ def handle_pending_input(message, pending):
 			send_message(chat_id, get_text("ERROR_GENERIC", html.escape(str(e))), reply_markup=back_markup, thread_id=thread_id)
 	elif action == "trackerSpeed":
 		try:
-			kbps = int(text)
-			if kbps < 0:
-				raise ValueError()
+			kbps = parse_speed(text)
 		except ValueError:
-			send_message(chat_id, get_text("INVALID_NUMBER"), reply_markup=back_markup, thread_id=thread_id)
+			send_message(chat_id, get_text("INVALID_SPEED"), reply_markup=back_markup, thread_id=thread_id)
 			return
 		try:
 			count = set_tracker_rule(pending["tracker"], pending["direction"], kbps)
@@ -6907,13 +7048,26 @@ def handle_pending_input(message, pending):
 			send_settings_menu(chat_id, thread_id=thread_id, prefix=get_text("SETTINGS_UPDATED"), screen="ratio")
 		except TorrentClientError as e:
 			send_message(chat_id, get_text("ERROR_GENERIC", html.escape(str(e))), reply_markup=back_markup, thread_id=thread_id)
+	elif action == "turtleLimit":
+		screen_name = "turtleDown" if pending.get("direction") == "down" else "turtleUp"
+		try:
+			kbps = parse_speed(text)
+		except ValueError:
+			kbps = 0
+		if kbps <= 0:
+			# Back on its screen, with the buttons to try again right there
+			send_settings_menu(chat_id, thread_id=thread_id, prefix=get_text("SETTINGS_TURTLE_LIMIT_INVALID"), screen=screen_name)
+			return
+		try:
+			client.set_alt_speed_limit(pending.get("direction") or "down", kbps)
+			send_settings_menu(chat_id, thread_id=thread_id, prefix=get_text("SETTINGS_UPDATED"), screen=screen_name)
+		except TorrentClientError as e:
+			send_message(chat_id, get_text("ERROR_GENERIC", html.escape(str(e))), reply_markup=back_markup, thread_id=thread_id)
 	elif action in ("downLimit", "upLimit"):
 		try:
-			kbps = int(text)
-			if kbps < 0:
-				raise ValueError()
+			kbps = parse_speed(text)
 		except ValueError:
-			send_message(chat_id, get_text("INVALID_NUMBER"), reply_markup=back_markup, thread_id=thread_id)
+			send_message(chat_id, get_text("INVALID_SPEED"), reply_markup=back_markup, thread_id=thread_id)
 			return
 		direction = "down" if action == "downLimit" else "up"
 		try:
@@ -6922,7 +7076,7 @@ def handle_pending_input(message, pending):
 			else:
 				client.set_speed_limit(direction, kbps, enabled=True)
 				remember_speed_limit(direction, kbps)
-			send_settings_menu(chat_id, thread_id=thread_id, prefix=get_text("SETTINGS_UPDATED"), screen="speed")
+			send_settings_menu(chat_id, thread_id=thread_id, prefix=get_text("SETTINGS_UPDATED"), screen="speedDown" if direction == "down" else "speedUp")
 		except TorrentClientError as e:
 			send_message(chat_id, get_text("ERROR_GENERIC", html.escape(str(e))), reply_markup=back_markup, thread_id=thread_id)
 
@@ -7225,7 +7379,7 @@ def command_turtle(message):
 		send_message(message.chat.id, client_error_text(e), reply_markup=close_markup(), thread_id=thread_id)
 		return
 	if settings["alt_speed_enabled"]:
-		text = get_text("TURTLE_ON", settings["alt_speed_down"], settings["alt_speed_up"], turtle_command())
+		text = get_text("TURTLE_ON", speed_text(settings["alt_speed_down"]), speed_text(settings["alt_speed_up"]), turtle_command())
 	else:
 		text = get_text("TURTLE_OFF", speed_label(settings), turtle_command())
 	markup = InlineKeyboardMarkup()
@@ -8310,13 +8464,40 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 			ask_for_input(chat_id, user_id, "globalRatio", get_text("SETTINGS_ASK_RATIO"), thread_id=thread_id, message_id=message_id,
 						back_call=settings_call("ratio"))
 
+		elif command == "speedSet":
+			# One of the limits offered with a button, 0 for none
+			try:
+				kbps = int(args[1])
+			except (IndexError, ValueError):
+				kbps = -1
+			if args and args[0] in ("tdown", "tup"):
+				# A limit of the turtle mode, which is never none
+				turtle_direction = "down" if args[0] == "tdown" else "up"
+				if kbps > 0 and client.supports_alt_speed:
+					client.set_alt_speed_limit(turtle_direction, kbps)
+				render_settings(chat_id, message_id, "turtleDown" if turtle_direction == "down" else "turtleUp")
+				return
+			direction = args[0] if args and args[0] in ("down", "up") else None
+			if direction and kbps == 0:
+				turn_speed_limit_off(direction)
+			elif direction and kbps > 0:
+				client.set_speed_limit(direction, kbps, enabled=True)
+				remember_speed_limit(direction, kbps)
+			render_settings(chat_id, message_id, "speedUp" if direction == "up" else "speedDown" if direction else "speed")
+
+		elif command == "setTurtleLimit":
+			direction = "up" if args and args[0] == "up" else "down"
+			ask_for_input(chat_id, user_id, "turtleLimit", get_text("SETTINGS_ASK_TURTLE_DOWN" if direction == "down" else "SETTINGS_ASK_TURTLE_UP"),
+						thread_id=thread_id, message_id=message_id, direction=direction,
+						back_call=settings_call("turtleDown" if direction == "down" else "turtleUp"))
+
 		elif command == "setDownLimit":
 			ask_for_input(chat_id, user_id, "downLimit", get_text("SETTINGS_ASK_DOWN_LIMIT"), thread_id=thread_id, message_id=message_id,
-						back_call=settings_call("speed"))
+						back_call=settings_call("speedDown"))
 
 		elif command == "setUpLimit":
 			ask_for_input(chat_id, user_id, "upLimit", get_text("SETTINGS_ASK_UP_LIMIT"), thread_id=thread_id, message_id=message_id,
-						back_call=settings_call("speed"))
+						back_call=settings_call("speedUp"))
 
 		elif command == "telemetryMenu":
 			text, markup = build_telemetry_settings()
@@ -8507,7 +8688,7 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 			current = bot_settings.get(f"template_{kind}") or {
 				"movie": DEFAULT_MOVIE_TEMPLATE, "series": DEFAULT_SERIES_TEMPLATE, "season": DEFAULT_SEASON_PACK_TEMPLATE}[kind]
 			example = {"movie": TEMPLATE_EXAMPLE_MOVIE, "series": TEMPLATE_EXAMPLE_SERIES, "season": TEMPLATE_EXAMPLE_SEASON}[kind]
-			current_block = get_text("TPL_ASK_CURRENT", html.escape(current), html.escape(parse_name(example) or "-"))
+			current_block = get_text("TPL_ASK_CURRENT", html.escape(localized_template(current)), html.escape(parse_name(example) or "-"))
 			prompt_key = {"movie": "TPL_ASK_MOVIE", "series": "TPL_ASK_SERIES", "season": "TPL_ASK_SEASON"}[kind]
 			prompt = get_text(prompt_key, f"{current_block}\n\n{get_text('TPL_FIELDS_HELP')}")
 			ask_for_input(chat_id, user_id, "template", prompt, thread_id=thread_id, message_id=message_id, kind=kind,

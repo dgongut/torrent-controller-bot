@@ -20,11 +20,11 @@ Lleva el control de tu gestor de torrents desde un único lugar.
 - ✅ Tamaño total de los torrents de cada listado, filtro o búsqueda
 - ✅ Listado de torrents con filtros (descargando, compartiendo, pausados, completados, con error...) y paginación, ordenable por fecha, nombre, tamaño, progreso, ratio, velocidad o última actividad
 - ✅ Búsqueda de torrents por nombre o por ruta
-- ✅ Añadir torrents enviando un fichero `.torrent`, un enlace magnet o una URL a un fichero `.torrent`, eligiendo el directorio de descarga
+- ✅ Añadir torrents enviando un fichero `.torrent`, un enlace magnet o una URL a un fichero `.torrent`, eligiendo la carpeta de descarga
 - ✅ Cola de añadidos: si el gestor no responde (está ocupado moviendo datos, reiniciándose...), lo que envías queda en cola, sobrevive a un reinicio del bot y se añade solo en cuanto el gestor responde
 - ✅ Arranca aunque el gestor no responda todavía (por ejemplo, si el bot arranca antes que él): avisa en el mensaje de arranque, se conecta solo en cuanto el gestor responde y te lo dice
 - ✅ Pausar, reanudar, verificar, reanunciar al tracker y borrar torrents (con o sin sus datos)
-- ✅ Mover torrents de directorio con aviso al terminar el movimiento
+- ✅ Mover torrents de carpeta con aviso al terminar el movimiento
 - ✅ Límites por torrent: hasta qué ratio compartir cada uno (el del gestor, sin límite, 0.5, 1, 2 u otro valor) y su velocidad de bajada y subida, y el ratio del propio gestor desde los ajustes
 - ✅ Límites por tracker: ratio y velocidad para todos los torrents de un tracker, los que ya tiene y los que vayan llegando (por ejemplo, compartir sin fin en los privados y poco en los públicos), desde los ajustes o desde el filtro de ese tracker
 - ✅ Renombrado con sugerencia automática para películas y series (`The.Matrix.1999.1080p.mkv` → `The Matrix (1999) - 1080p.mkv`)
@@ -34,10 +34,10 @@ Lleva el control de tu gestor de torrents desde un único lugar.
 - ✅ Acciones masivas sobre un filtro o búsqueda: reanudar, pausar, verificar, reanunciar, borrar, mover todos o fijarles el límite de ratio y de velocidad
 - ✅ Filtro de torrents por tracker e información del tracker en el detalle de cada torrent
 - ✅ Categorías de qBittorrent: filtrar por ellas, asignarlas y elegirlas al añadir un torrent
-- ✅ Ajustes del gestor: modo tortuga y límites de velocidad de subida/bajada
+- ✅ Ajustes del gestor: modo tortuga (y sus límites) y límites de velocidad de subida/bajada
 - ✅ Notificaciones de descarga completada, de errores en torrents, de torrents añadidos fuera del bot y de torrents que dejan de compartir al llegar a su límite de ratio, con un botón para que sigan compartiendo (activables desde los ajustes)
 - ✅ Quitar del gestor los torrents que dejan de compartir al llegar a su límite (de ratio o de tiempo compartiendo), sin tocar los ficheros descargados, con aviso opcional (desactivado por defecto)
-- ✅ Descarga automática sin preguntar la ruta, con directorio configurable
+- ✅ Descarga automática sin preguntar la carpeta, que se puede elegir
 - ✅ Renombrado automático al añadir un torrent, opcionalmente también de las subcarpetas y archivos que contiene y de los torrents añadidos fuera del bot (activable desde los ajustes)
 - ✅ Sustituir una versión anterior: si el nombre de una descarga ya lo tiene otro torrent, al terminar te ofrece borrar el anterior (con sus datos), o lo hace solo. También a mano desde la ficha, y esperando a que lleve unos días compartiendo
 - ✅ Carpeta de la serie: un episodio nuevo se ofrece (o va directo, si lo activas) a la carpeta donde ya tienes los anteriores, y una serie nueva puede ir a su propia carpeta
@@ -381,6 +381,18 @@ Desde la 1.7.0 el bot envía una vez al día unas cifras anónimas para saber cu
 **Cómo se desactiva:** desde `/settings` → *Estadísticas anónimas*, o con `TELEMETRY=false`. Al desactivarlas se borra también el identificador de la instalación.
 
 Están activadas por defecto. Nada se envía hasta que el bot lleva al menos 10 minutos en marcha. Tampoco se envía si `/config` no está en un volumen, porque sin él cada vez que se recreara el contenedor contaría como una instalación nueva.
+
+<!-- dockerhub:skip -->
+## De dónde sale la imagen
+
+La imagen de Docker Hub no se construye en el ordenador de nadie: la construye GitHub Actions al publicar el tag de cada versión, con el código de ese tag, y el registro de la construcción es público ([Actions](https://github.com/dgongut/torrent-controller-bot/actions/workflows/docker-image.yml)). Cada imagen lleva además una atestación firmada que dice qué workflow, de qué repositorio y desde qué commit la construyó. Se puede comprobar con la [CLI de GitHub](https://cli.github.com/):
+
+```
+gh attestation verify oci://docker.io/dgongut/torrent-controller-bot:1.17.0 --owner dgongut
+```
+
+Así se construyen las versiones desde la 1.17.0; las anteriores se subieron a mano.
+<!-- /dockerhub:skip -->
 
 ## Anotaciones
 > [!NOTE]

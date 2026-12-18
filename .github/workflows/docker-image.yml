@@ -1,0 +1,127 @@
+name: Docker image
+
+# Builds the image of a release and pushes it to Docker Hub when its tag is
+# pushed. It is built here and not on a developer's machine so that anyone can
+# check that what is on Docker Hub is what the tag has: the build is in the
+# public log of this run, and the image carries a signed attestation saying
+# which workflow, of which repository, built it from which commit.
+#
+#   gh attestation verify oci://docker.io/dgongut/torrent-controller-bot:<version> --owner dgongut
+#
+# The Dockerfile takes the source from the zip GitHub serves for the tag, so
+# the tag has to exist: the build only runs for one. Run by hand, it does one
+# of two things:
+#   - with "latest" empty, it builds again the tag picked in "Use workflow
+#     from" (after a failed run, for example). Only tags that have this file,
+#     which are the ones from v1.17.0 on;
+#   - with a version in "latest", it builds nothing: it points latest at that
+#     version, which has to be on Docker Hub already. That is the way back
+#     when a version turns out wrong, and it works with any version, the ones
+#     from before this workflow too. Run it from main.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      latest:
+        description: "Only move latest: the version on Docker Hub it should point at (1.16.6). Empty builds the tag picked above"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: dgongut/torrent-controller-bot
+
+jobs:
+  publish:
+    if: github.ref_type == 'tag' && !inputs.latest
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      # The three the attestation needs: a token to sign with, and where it is kept
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@v7
+
+      # An image that says one version and holds another is worse than none:
+      # the tag, the VERSION of the bot and the one the Dockerfile downloads
+      # have to be the same before anything is built
+      - name: The tag is the version of the code
+        id: version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          code="$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' torrent-controller-bot.py)"
+          dockerfile="$(sed -n 's/^ARG VERSION=\(.*\)$/\1/p' Dockerfile)"
+          if [ "${tag}" != "${code}" ] || [ "${tag}" != "${dockerfile}" ]; then
+            echo "::error::the tag ${GITHUB_REF_NAME} does not match VERSION in torrent-controller-bot.py (${code}) and in the Dockerfile (${dockerfile})"
+            exit 1
+          fi
+          echo "version=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "${GITHUB_OUTPUT}"
+
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # arm64 and arm/v7 are built by emulation
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/build-push-action@v7
+        id: build
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.version.outputs.version }}
+            ${{ env.IMAGE }}:latest
+          build-args: |
+            VERSION=${{ steps.version.outputs.version }}
+            BUILD_DATE=${{ steps.version.outputs.date }}
+            VCS_REF=${{ github.sha }}
+
+      # Signed with a certificate issued for this run: it cannot be made
+      # anywhere else, which is what tells this image from one pushed by hand
+      - uses: actions/attest@v4
+        with:
+          subject-name: index.docker.io/${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+  # latest moved to a version that is already there, without building: the
+  # same image, with the same digest and attestation it was published with
+  latest:
+    if: github.event_name == 'workflow_dispatch' && inputs.latest
+    runs-on: ubuntu-24.04
+    steps:
+      # Through the environment, never written into the script: what is typed
+      # in the form is not run as a command
+      - name: A version, and nothing else
+        env:
+          VERSION: ${{ inputs.latest }}
+        run: |
+          if ! printf '%s' "${VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::'${VERSION}' is not a version like 1.16.6"
+            exit 1
+          fi
+
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@v4
+
+      # Fails, moving nothing, when that version is not on Docker Hub
+      - name: Point latest at it
+        env:
+          VERSION: ${{ inputs.latest }}
+        run: |
+          docker buildx imagetools create --tag "${IMAGE}:latest" "${IMAGE}:${VERSION}"
+          docker buildx imagetools inspect "${IMAGE}:latest"

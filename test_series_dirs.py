@@ -17,6 +17,7 @@ import dataclasses
 import importlib.util
 import itertools
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -403,6 +404,9 @@ class FakeClient:
 
 	def set_alt_speed(self, enabled):
 		self.session["alt_speed_enabled"] = enabled
+
+	def set_alt_speed_limit(self, direction, kbps):
+		self.session[f"alt_speed_{direction}"] = kbps
 
 	def set_speed_limit(self, direction, kbps, enabled=True):
 		if kbps is not None:
@@ -1671,7 +1675,7 @@ check("the main screen has one row per section", calls[:-2], [
 check("and goes back to the dashboard", calls[-2:], [bot.build_call("dashboard"), bot.build_call("cerrar")])
 check("no toggle on the main screen", [c for c in calls if c.startswith("toggleSetting")], [])
 labels = button_texts(last()[2])
-check("the limits row leads to the limits", labels[0], bot.get_text("SETTINGS_ROW_LIMITS"))
+check("the limits row leads to the limits, and says there is none", labels[0], bot.get_text("SETTINGS_ROW_LIMITS", bot.get_text("LIMITS_ROW_NONE")))
 check("where the speed row tells the speed", button_texts(bot.build_settings("limits")[1])[0], bot.get_text("SETTINGS_ROW_SPEED", bot.get_text("NO_LIMIT")))
 check("the notices row counts them", labels[1], bot.get_text("SETTINGS_ROW_NOTIFY", 2, 4))
 check("the add row tells the mode", labels[2], bot.get_text("SETTINGS_ROW_ADD", bot.get_text("ADD_MODE_ASK")))
@@ -1680,11 +1684,13 @@ check("the replacement row tells how long it waits", labels[4], bot.get_text("SE
 check("the favorites row counts them", labels[5], bot.get_text("SETTINGS_ROW_FAV_DIRS", 0))
 check("an unknown screen is the main one", title_of(screen(bot.build_call("settings", "nope"))[0]), bot.get_text("SETTINGS_TITLE", "Fake 1.0"))
 
-titles = {"limits": "SETTINGS_LIMITS_TITLE", "speed": "SETTINGS_SPEED_TITLE", "notify": "SETTINGS_NOTIFY_TITLE", "add": "SETTINGS_ADD_TITLE", "rename": "SETTINGS_RENAME_TITLE"}
+titles = {"limits": "SETTINGS_LIMITS_TITLE", "speed": "SETTINGS_SPEED_TITLE", "speedDown": "SETTINGS_SPEED_DOWN_TITLE", "speedUp": "SETTINGS_SPEED_UP_TITLE",
+		"turtleDown": "SETTINGS_TURTLE_DOWN_TITLE", "turtleUp": "SETTINGS_TURTLE_UP_TITLE",
+		"notify": "SETTINGS_NOTIFY_TITLE", "add": "SETTINGS_ADD_TITLE", "rename": "SETTINGS_RENAME_TITLE"}
 for name, key in titles.items():
 	text, calls = screen(bot.build_call("settings", name))
 	check(f"the {name} screen has its title", title_of(text), bot.get_text(key))
-	parent = "limits" if name == "speed" else "main"
+	parent = "limits" if name == "speed" else "speed" if name.startswith(("speed", "turtle")) else "main"
 	check(f"the {name} screen goes back to the {parent} one", calls[-2:], [bot.build_call("settings", parent), bot.build_call("cerrar")])
 	for call in calls:
 		if call.startswith("toggleSetting"):
@@ -1706,7 +1712,7 @@ check("turtle mode shows on the speed row", button_texts(bot.build_settings("lim
 press(bot.build_call("toggleAltSpeed"))
 CLIENT.set_speed_limit("down", 5000)
 check("a limit shows on the speed row", button_texts(bot.build_settings("limits")[1])[0],
-	bot.get_text("SETTINGS_ROW_SPEED", bot.get_text("SPEED_VALUE_LIMITS", "5000 KB/s", bot.get_text("NO_LIMIT"))))
+	bot.get_text("SETTINGS_ROW_SPEED", bot.get_text("SPEED_VALUE_LIMITS", bot.speed_text(5000), bot.get_text("NO_LIMIT"))))
 
 fresh(auto_download=True)
 text, calls = screen(bot.build_call("settings", "add"))
@@ -1758,13 +1764,174 @@ SCREENS.clear()
 bot.pending_inputs.clear()
 press(bot.build_call("setDownLimit"))
 pending = bot.pop_pending_input(1, 1)
-check("typing a limit can be cancelled back to the speed screen", pending["back_call"], bot.build_call("settings", "speed"))
+check("typing a limit can be cancelled back to the screen of that limit", pending["back_call"], bot.build_call("settings", "speedDown"))
 SENT_BEFORE = len(SCREENS)
 message = type("M", (), {"chat": type("C", (), {"id": 1})(), "message_thread_id": None, "text": "800", "message_id": 9,
 						"from_user": type("U", (), {"id": 1})()})()
 bot.handle_pending_input(message, pending)
 check("the limit is set", (CLIENT.session["speed_limit_down"], CLIENT.session["speed_limit_down_enabled"]), (800, True))
-check("and the speed screen comes back", SCREENS[-1][1].startswith(f"{bot.get_text('SETTINGS_UPDATED')}\n\n{bot.get_text('SETTINGS_SPEED_TITLE')}"), True)
+check("and the screen of that limit comes back", SCREENS[-1][1].startswith(f"{bot.get_text('SETTINGS_UPDATED')}\n\n{bot.get_text('SETTINGS_SPEED_DOWN_TITLE')}"), True)
+
+# The speed screen: every button tells what there is, and each limit has a screen like the one of the ratio
+def labelled(call):
+	press(call)
+	return last()[1], buttons(last()[2])
+
+
+fresh()
+text, shown = labelled(bot.build_call("settings", "speed"))
+check("the speed screen has the turtle with its state and one button per limit telling it, then the way back to the limits",
+	shown, [(f"❌ {bot.get_text('BUTTON_TOGGLE_ALT_SPEED')}", bot.build_call("toggleAltSpeed")),
+		(bot.get_text("SETTINGS_DOWN_LIMIT", bot.get_text("NO_LIMIT")), bot.build_call("settings", "speedDown")),
+		(bot.get_text("SETTINGS_UP_LIMIT", bot.get_text("NO_LIMIT")), bot.build_call("settings", "speedUp")),
+		(bot.get_text("BUTTON_BACK"), bot.build_call("settings", "limits")), (bot.get_text("BUTTON_CLOSE"), bot.build_call("cerrar"))])
+check("no button of it is a switch that hides its state", [label for label, _ in shown if "/" in label], [])
+check("off, it says how the limits of the turtle are changed", bot.get_text("SETTINGS_ALT_SPEED_HINT") in text, True)
+
+# With the turtle on, the limits seen and changed are its own
+CLIENT.set_speed_limit("up", 500)
+text, shown = labelled(bot.build_call("toggleAltSpeed"))
+check("the turtle turned on shows on its button, and the limits offered are the ones of the turtle",
+	shown[:3], [(f"✅ {bot.get_text('BUTTON_TOGGLE_ALT_SPEED')}", bot.build_call("toggleAltSpeed")),
+		(bot.get_text("SETTINGS_TURTLE_DOWN_LIMIT", "50 KB/s"), bot.build_call("settings", "turtleDown")),
+		(bot.get_text("SETTINGS_TURTLE_UP_LIMIT", "10 KB/s"), bot.build_call("settings", "turtleUp"))])
+check("the usual ones are not offered meanwhile", [c for _, c in shown if c in (bot.build_call("settings", "speedDown"), bot.build_call("settings", "speedUp"))], [])
+check("but told, as the ones that come back", bot.get_text("SETTINGS_ALT_SPEED_RULES", bot.get_text("SPEED_VALUE_LIMITS", bot.get_text("NO_LIMIT"), "500 KB/s")) in text, True)
+check("a screen of a usual limit, from a button of before, says the turtle rules", bot.get_text("SETTINGS_ALT_SPEED_OVERRIDES") in labelled(bot.build_call("settings", "speedDown"))[0], True)
+for direction, sub, title, value in (("down", "turtleDown", "SETTINGS_TURTLE_DOWN_TITLE", 50), ("up", "turtleUp", "SETTINGS_TURTLE_UP_TITLE", 10)):
+	code = "tdown" if direction == "down" else "tup"
+	text, shown = labelled(bot.build_call("settings", sub))
+	check(f"[turtle {direction}] its screen has its title and goes back to the speed", (title_of(text), [c for _, c in shown][-2:]),
+		(bot.get_text(title), [bot.build_call("settings", "speed"), bot.build_call("cerrar")]))
+	offered = sorted(set(bot.TURTLE_PRESETS) | {value})
+	check(f"[turtle {direction}] the low ones and the one it has, marked, and one to type: never none", shown[:-2],
+		[((f"✅ " if kbps == value else "") + f"{kbps} KB/s", bot.build_call("speedSet", code, kbps)) for kbps in offered]
+		+ [(bot.get_text("BUTTON_RATIO_CUSTOM"), bot.build_call("setTurtleLimit", direction))])
+	check(f"[turtle {direction}] with it on, nothing says it is off", bot.get_text("SETTINGS_TURTLE_OFF_NOTE") in text, False)
+	text, shown = labelled(bot.build_call("speedSet", code, 100))
+	check(f"[turtle {direction}] picking one sets the limit of the turtle, not the usual one",
+		(CLIENT.session[f"alt_speed_{direction}"], CLIENT.session["speed_limit_up"], CLIENT.session["speed_limit_down_enabled"]), (100, 500, False))
+	check(f"[turtle {direction}] and moves the mark, on the same screen", (title_of(text), [label for label, _ in shown if label.startswith("✅")]), (bot.get_text(title), ["✅ 100 KB/s"]))
+	for refused in (0, -5, "nonsense"):
+		press(bot.build_call("speedSet", code, refused))
+	check(f"[turtle {direction}] a button with no limit or one that cannot be changes nothing", CLIENT.session[f"alt_speed_{direction}"], 100)
+	# Typed
+	bot.pending_inputs.clear()
+	press(bot.build_call("setTurtleLimit", direction))
+	pending = bot.pop_pending_input(1, 1)
+	check(f"[turtle {direction}] the one to type asks, and can be cancelled back to its screen", (pending["action"], pending["direction"], pending["back_call"]),
+		("turtleLimit", direction, bot.build_call("settings", sub)))
+	for answer, stored, told in (("0", 100, "SETTINGS_TURTLE_LIMIT_INVALID"), ("lento", 100, "SETTINGS_TURTLE_LIMIT_INVALID"), ("75", 75, "SETTINGS_UPDATED")):
+		message = type("M", (), {"chat": type("C", (), {"id": 1})(), "message_thread_id": None, "text": answer, "message_id": 9, "from_user": type("U", (), {"id": 1})()})()
+		bot.handle_pending_input(message, dict(pending))
+		check(f"[turtle {direction}] «{answer}» leaves it at {stored}", CLIENT.session[f"alt_speed_{direction}"], stored)
+		check(f"[turtle {direction}] «{answer}» is answered on its screen", SCREENS[-1][1].startswith(f"{bot.get_text(told)}\n\n{bot.get_text(title)}"), True)
+check("the speed screen tells the new limits of the turtle on its buttons",
+	[label for label, _ in labelled(bot.build_call("settings", "speed"))[1]][1:3], [bot.get_text("SETTINGS_TURTLE_DOWN_LIMIT", "75 KB/s"), bot.get_text("SETTINGS_TURTLE_UP_LIMIT", "75 KB/s")])
+text, shown = labelled(bot.build_call("toggleAltSpeed"))
+check("turned off again, the usual limits are the ones offered, as they were",
+	([c for _, c in shown][1:3], shown[2][0], bot.get_text("SETTINGS_ALT_SPEED_HINT") in text),
+	([bot.build_call("settings", "speedDown"), bot.build_call("settings", "speedUp")], bot.get_text("SETTINGS_UP_LIMIT", "500 KB/s"), True))
+check("a screen of a limit of the turtle, from a button of before, says it is off", bot.get_text("SETTINGS_TURTLE_OFF_NOTE") in labelled(bot.build_call("settings", "turtleDown"))[0], True)
+bot.client.supports_alt_speed = False
+text, shown = labelled(bot.build_call("settings", "turtleDown"))
+check("a manager without turtle mode has no such screen: it is the speed one", title_of(text), bot.get_text("SETTINGS_SPEED_TITLE"))
+press(bot.build_call("speedSet", "tdown", 300))
+check("nor is anything set by a button of it", CLIENT.session["alt_speed_down"], 75)
+check("and says nothing of how its limits are changed", bot.get_text("SETTINGS_ALT_SPEED_HINT") in text, False)
+bot.client.supports_alt_speed = True
+for direction, sub, ask, title in (("down", "speedDown", "setDownLimit", "SETTINGS_SPEED_DOWN_TITLE"), ("up", "speedUp", "setUpLimit", "SETTINGS_SPEED_UP_TITLE")):
+	fresh()
+	bot_settings.set("saved_speed_limits", {})
+	text, shown = labelled(bot.build_call("settings", sub))
+	check(f"[{direction}] the screen of the limit has its title and goes back to the speed", (title_of(text), [c for _, c in shown][-2:]),
+		(bot.get_text(title), [bot.build_call("settings", "speed"), bot.build_call("cerrar")]))
+	check(f"[{direction}] no limit, the usual ones and one to type, none marked but the one there is", shown[:-2],
+		[(f"✅ {bot.get_text('BUTTON_RATIO_NONE')}", bot.build_call("speedSet", direction, 0))]
+		+ [(bot.speed_text(kbps), bot.build_call("speedSet", direction, kbps)) for kbps in bot.SPEED_PRESETS]
+		+ [(bot.get_text("BUTTON_RATIO_CUSTOM"), bot.build_call(ask))])
+	check(f"[{direction}] the usual ones side by side", [len(row) for row in last()[2].keyboard][:3], [1, 3, 1])
+	text, shown = labelled(bot.build_call("speedSet", direction, 1000))
+	check(f"[{direction}] picking one sets it", (CLIENT.session[f"speed_limit_{direction}"], CLIENT.session[f"speed_limit_{direction}_enabled"]), (1000, True))
+	check(f"[{direction}] and moves the mark, on the same screen", (title_of(text), [label for label, _ in shown if label.startswith("✅")]), (bot.get_text(title), [f"✅ {bot.speed_text(1000)}"]))
+	check(f"[{direction}] the speed screen tells it on its button",
+		bot.get_text("SETTINGS_DOWN_LIMIT" if direction == "down" else "SETTINGS_UP_LIMIT", bot.speed_text(1000)) in [label for label, _ in labelled(bot.build_call("settings", "speed"))[1]], True)
+	CLIENT.set_speed_limit(direction, 750)
+	bot.remember_speed_limit(direction, 750)
+	text, shown = labelled(bot.build_call("settings", sub))
+	check(f"[{direction}] a limit that is none of the usual ones is offered with them, in two rows, and marked",
+		([label for label, call in shown if call.startswith("speedSet") and not call.endswith("|0")], [len(row) for row in last()[2].keyboard][1:3]),
+		(["500 KB/s", "✅ 750 KB/s", bot.speed_text(1000), bot.speed_text(5000)], [2, 2]))
+	text, shown = labelled(bot.build_call("speedSet", direction, 0))
+	check(f"[{direction}] no limit turns it off", CLIENT.session[f"speed_limit_{direction}_enabled"], False)
+	check(f"[{direction}] and the one it had is still there to bring back, unmarked",
+		[label for label, call in shown if label.startswith("✅") or call == bot.build_call("speedSet", direction, 750)], [f"✅ {bot.get_text('BUTTON_RATIO_NONE')}", "750 KB/s"])
+	for refused in (-5, "nonsense"):
+		press(bot.build_call("speedSet", direction, refused))
+	press(bot.build_call("speedSet", "sideways", 500))
+	check(f"[{direction}] a button with a limit that cannot be changes nothing", CLIENT.session[f"speed_limit_{direction}_enabled"], False)
+fresh()
+bot_settings.set("saved_speed_limits", {})
+CLIENT.set_speed_limit("down", 800)
+check("the limits row tells the limit there is, and only that one",
+	button_texts(bot.build_settings()[1])[0], bot.get_text("SETTINGS_ROW_LIMITS", "🔽 800 KB/s"))
+CLIENT.set_speed_limit("up", 100)
+check("both when there are both", button_texts(bot.build_settings()[1])[0], bot.get_text("SETTINGS_ROW_LIMITS", "🔽 800 KB/s · 🔼 100 KB/s"))
+press(bot.build_call("toggleAltSpeed"))
+check("and the turtle instead, while it is on", button_texts(bot.build_settings()[1])[0], bot.get_text("SETTINGS_ROW_LIMITS", bot.get_text("SPEED_VALUE_ALT")))
+press(bot.build_call("toggleAltSpeed"))
+
+# A speed limit reads in MB/s from 1000 KB/s up, and is typed either way
+D = bot.decimal
+check("under 1000 KB/s a limit reads in KB/s", (bot.speed_text(50), bot.speed_text(999)), ("50 KB/s", "999 KB/s"))
+check("and in MB/s from there on, with the decimals it needs and no more",
+	[bot.speed_text(kbps) for kbps in (1000, 5000, 1500, 1024, 12345)], ["1 MB/s", "5 MB/s", D("1.5") + " MB/s", D("1.02") + " MB/s", D("12.35") + " MB/s"])
+for typed, kbps in (("500", 500), ("0", 0), ("500 kb", 500), ("500KB/s", 500), ("5MB", 5000), ("5 MB", 5000), ("5  MB", 5000), ("5mb", 5000),
+					("5 mb/s", 5000), (" 5 M ", 5000), ("1,5 MB", 1500), ("1.5MB", 1500), ("2 megas", 2000), ("0 MB", 0)):
+	check(f"«{typed}» typed as a speed is {kbps} KB/s", bot.parse_speed(typed), kbps)
+for typed in ("", "rápido", "5 GB", "1,5", "0,0001 MB", "-5", "5 MB extra", "MB", "5 M B"):
+	try:
+		refused = bot.parse_speed(typed)
+	except ValueError:
+		refused = None
+	check(f"«{typed}» is no speed", refused, None)
+fresh()
+bot_settings.set("saved_speed_limits", {})
+for typed, stored in (("5MB", 5000), ("5 MB", 5000), ("5  MB", 5000), ("750", 750)):
+	bot.pending_inputs.clear()
+	press(bot.build_call("setDownLimit"))
+	pending = bot.pop_pending_input(1, 1)
+	message = type("M", (), {"chat": type("C", (), {"id": 1})(), "message_thread_id": None, "text": typed, "message_id": 9, "from_user": type("U", (), {"id": 1})()})()
+	bot.handle_pending_input(message, pending)
+	check(f"«{typed}» typed for the download limit sets {stored} KB/s", (CLIENT.session["speed_limit_down"], CLIENT.session["speed_limit_down_enabled"]), (stored, True))
+	check(f"«{typed}» and the screen tells it as it reads", bot.get_text("RATIO_LIMIT_NOW", bot.speed_text(stored)) in SCREENS[-1][1], True)
+bot.pending_inputs.clear()
+press(bot.build_call("setDownLimit"))
+pending = bot.pop_pending_input(1, 1)
+message = type("M", (), {"chat": type("C", (), {"id": 1})(), "message_thread_id": None, "text": "rápido", "message_id": 9, "from_user": type("U", (), {"id": 1})()})()
+bot.handle_pending_input(message, pending)
+check("what is no speed is told as such, and changes nothing", (SCREENS[-1][1], CLIENT.session["speed_limit_down"]), (bot.get_text("INVALID_SPEED"), 750))
+press(bot.build_call("toggleAltSpeed"))
+check("the limits of the turtle read the same way", bot.get_text("SETTINGS_ALT_SPEED", bot.get_text("ENABLED"), "50 KB/s", "10 KB/s") in bot.build_settings("speed")[0], True)
+press(bot.build_call("toggleAltSpeed"))
+
+# The templates are shown with the names of the fields the help lists, whatever names they were written with
+fresh()
+shown_fields = set(re.findall(r"\{([^{}\[\].]+)\}", bot.get_text("TPL_FIELDS_HELP")))
+for kind, default in (("movie", bot.DEFAULT_MOVIE_TEMPLATE), ("series", bot.DEFAULT_SERIES_TEMPLATE), ("season", bot.DEFAULT_SEASON_PACK_TEMPLATE)):
+	localized = bot.localized_template(default)
+	check(f"the default {kind} template only names fields the help lists", set(re.findall(r"\{([^{}\[\].]+?)(?:\.\d+)?\}", localized)) <= shown_fields, True)
+	check(f"and it is the same template: it validates and renders the same", (bot.validate_template(localized), re.sub(r"\{[^{}]+\}", "{}", localized)),
+		(bot.validate_template(default), re.sub(r"\{[^{}]+\}", "{}", default)))
+if bot.LANGUAGE.lower() == "es":
+	check("in Spanish the default movie template reads in Spanish", bot.localized_template(bot.DEFAULT_MOVIE_TEMPLATE), "{titulo}[ ({año})] - {resolucion}[ {hdr}][.{extension}]")
+	check("the padding of a field stays with it", bot.localized_template("{season}x{episode.2} - {title}"), "{temporada}x{episodio.2} - {titulo}")
+	check("accents and capitals in a typed name are understood", bot.localized_template("{Título} {AÑO}"), "{titulo} {año}")
+check("a field nobody knows is left as it was typed", bot.localized_template("{title} {whatever}").endswith("{whatever}"), True)
+check("and so is text that is no field", bot.localized_template("Pelis - [x]"), "Pelis - [x]")
+press(bot.build_call("tplMenu"))
+check("the templates screen shows no field name the help does not list",
+	set(re.findall(r"\{([^{}\[\].<>]+?)(?:\.\w+)?\}", last()[1])) <= shown_fields | {"campo"}, True)
 
 # --- Names the parser cannot tell apart ------------------------------------------
 # A pack that may be ten seasons ('Friends Season 1 - 10') must not take the
