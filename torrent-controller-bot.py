@@ -4903,9 +4903,9 @@ def deferred_auto_rename(torrent_id, original_name, chat_id=None, thread_id=None
 		if renamed:
 			notify(get_text("NOTIFY_AUTO_RENAMED", html.escape(original_name), html.escape(renamed)), chat_id, thread_id)
 		if duplicate:
-			hint = replace_hint()
-			text = get_text("NOTIFY_AUTO_RENAME_DUPLICATE", html.escape(original_name), html.escape(duplicate))
-			notify(f"{text}\n{hint}" if hint else text, chat_id, thread_id)
+			hint = replace_hint(duplicate)
+			notify(f"🧲 <b>{html.escape(original_name)}</b>\n{hint}" if hint
+				else get_text("NOTIFY_AUTO_RENAME_DUPLICATE", html.escape(original_name), html.escape(duplicate)), chat_id, thread_id)
 		if files_renamed:
 			notify(f"{get_text('NOTIFY_AUTO_RENAMED_FILES', html.escape(renamed or original_name))}\n{files_renamed}", chat_id, thread_id)
 		return
@@ -4924,10 +4924,7 @@ def auto_rename_lines(torrent):
 		if renamed:
 			lines.append(get_text("ADD_AUTO_RENAMED", html.escape(renamed)))
 		if duplicate:
-			lines.append(get_text("ADD_AUTO_RENAME_DUPLICATE", html.escape(duplicate)))
-			hint = replace_hint()
-			if hint:
-				lines.append(hint)
+			lines.append(replace_hint(duplicate) or get_text("ADD_AUTO_RENAME_DUPLICATE", html.escape(duplicate)))
 		if files_renamed:
 			lines.append(files_renamed)
 	except TorrentClientError as e:
@@ -4952,16 +4949,19 @@ def auto_replace_enabled():
 	return replace_enabled() and auto_rename_enabled() and bool(bot_settings.get("auto_replace"))
 
 
-def replace_hint():
-	"""What will happen to a torrent whose rename was skipped for a duplicate,
-	or None when nothing will: the offer travels in the completion notice"""
+def replace_hint(name):
+	"""What will happen to a torrent whose rename was skipped because another
+	one has that name, or None when nothing will: the offer travels in the
+	completion notice. It is told instead of the rename that was skipped, not
+	after it: the torrent does take the name in the end, so nothing went wrong"""
+	name = html.escape(name)
 	if not replace_enabled():
 		return None
 	if auto_replace_enabled():
 		minimum = replace_min_days()
-		return get_text("REPLACE_HINT_AUTO_MIN", days_text(minimum)) if minimum > 0 else get_text("REPLACE_HINT_AUTO")
+		return get_text("REPLACE_HINT_AUTO_MIN", name, days_text(minimum)) if minimum > 0 else get_text("REPLACE_HINT_AUTO", name)
 	if bot_settings.get("notify_completed"):
-		return get_text("REPLACE_HINT_ASK")
+		return get_text("REPLACE_HINT_ASK", name)
 	return None
 
 
@@ -5004,6 +5004,27 @@ def files_unknown(torrent):
 	return not torrent.files and (torrent.total_size or 0) > 0
 
 
+# What a media manager writes of its own in a name ("{imdb-tt1375666}",
+# "[tmdbid-27205]") and a size in pixels: the parser does not know them, and
+# takes them for something that tells the name apart from its siblings
+LIBRARY_ID_PATTERN = re.compile(r"(?i)[\[({]\s*(?:imdb|tmdb|tvdb)(?:id)?\s*[-=:][^\])}]*[\])}]")
+FRAME_PATTERN = re.compile(r"(?<!\d)(\d{3,4})[xX]\d{3,4}(?!\d)")
+HEIGHT_PATTERN = re.compile(r"(?i)(?<!\d)(\d{3,4})[pi](?![a-z])")
+# "4K Remastered" is what the copy was made from, not what it is
+UHD_PATTERN = re.compile(r"(?i)(?<![a-z0-9])(?:4k(?![\s._-]*(?:remaster|restor|scan))|uhd)(?![a-z0-9])|uhd[\s._-]?remux")
+FULL_HD_PATTERN = re.compile(r"(?i)(?<![a-z0-9])(?:full[\s._-]?hd|fhd)(?![a-z0-9])")
+PART_PATTERN = re.compile(r"(?i)(?<![a-z0-9])(?:part|parte|pt|cd|dis[ck]|disco|vol|volume|volumen)[\s._-]*(\d{1,2}|[ivx]{1,4})(?![a-z0-9])")
+
+
+def title_key(title):
+	"""What two titles are compared by. comparable_text only keeps the latin
+	letters, so of a title in another alphabet it would leave its numbers at
+	most, and any two of them would be the same one"""
+	plain = "".join(char for char in unicodedata.normalize("NFKD", title or "") if not unicodedata.combining(char)).casefold()
+	words = re.findall(r"[^\W_]+", plain)
+	return comparable_text(title) if all(word.isascii() for word in words) else " ".join(words)
+
+
 def replace_key(name):
 	"""What names two copies of the same thing share: a film is its title and
 	its year (without it two films with the same title would be the same one),
@@ -5012,24 +5033,34 @@ def replace_key(name):
 	another pack. Without the quality and the rest the suggested name carries:
 	the copy a library renamed ("Origen (2010) - mHD.mkv") and the release
 	that supersedes it ("Origen (2010) - 1080p.mkv") are the same film whatever
-	their names say. None when it cannot be read"""
+	their names say. None when it cannot be read, or when the name says
+	something that tells it apart from its siblings (a volume, an air date, a
+	soundtrack) and that the key would lose"""
+	name = LIBRARY_ID_PATTERN.sub(" ", name or "")
 	try:
-		metadata = parse_metadata(name)
+		metadata = parse_metadata(HEIGHT_PATTERN.sub("1080p", FRAME_PATTERN.sub("1080p", name)))
+		identity = series_identity(name) if metadata.get("is_series") else None
 	except TemplateError:
 		return None
-	title = comparable_text(metadata.get("title") or "")
-	if not title:
+	# With the season in front of the title, as the default templates write it
+	# ("T2 - Loki - 1080p"), the parser finds no title, and takes it for that
+	# something: only series_identity reads those names
+	if metadata.get("ambiguous") and metadata.get("title"):
 		return None
 	if metadata.get("is_series"):
-		identity = series_identity(name)
-		if identity is None or identity["season"] in (None, ""):
+		if identity is None or identity["season"] is None:
 			return None
 		episode = str(metadata.get("episode_number") or "")
-		return ("series", identity["key"], identity["season"], episode.zfill(2) if episode.isdigit() else episode)
-	year = str(metadata.get("year") or "")
-	if not year:
-		return None
-	return ("movie", title, year)
+		return ("series", title_key(identity["title"]), identity["season"], episode.zfill(2) if episode.isdigit() else episode)
+	title, year = title_key(metadata.get("title")), str(metadata.get("year") or "")
+	return ("movie", title, year) if title and year else None
+
+
+def same_part(a, b):
+	"""Whether two names can be the same part of something: not when both say
+	which one they are and it is another ("S01E05 Part 1" and "S01E05 Part 2")"""
+	parts = [{part.lower() for part in PART_PATTERN.findall(name or "")} for name in (a, b)]
+	return not parts[0] or not parts[1] or parts[0] == parts[1]
 
 
 def replace_by_name(previous, suggested):
@@ -5058,21 +5089,42 @@ def same_series_year(a, b):
 	return years[0] is None or years[1] is None or abs(years[0] - years[1]) <= 2
 
 
-RESOLUTION_HEIGHTS = {"8k": 4320, "4320p": 4320, "4k": 2160, "uhd": 2160, "2160p": 2160, "1080p": 1080, "1080i": 1080,
-	"720p": 720, "576p": 576, "480p": 480, "sd": 480}
-RESOLUTION_PATTERN = re.compile(r"(?i)(?<![a-z0-9])(8k|4320p|4k|uhd|2160p|1080p|1080i|720p|576p|480p|sd)(?![a-z0-9])")
+def resolution_range(name):
+	"""The resolution a name states, as (the least it can be, the most), None
+	when it states none or one that cannot be compared ("mHD"). The lines go
+	before the words: "UHD BluRay 1080p" is a 1080p. A remux that does not say
+	of what, which is how the default template leaves them, is of a Blu-ray:
+	1080p or 2160p"""
+	name = name or ""
+	height = HEIGHT_PATTERN.search(name)
+	if height:
+		return int(height.group(1)), int(height.group(1))
+	frame = FRAME_PATTERN.search(name)
+	if frame:
+		width = int(frame.group(1))
+		lines = next((lines for least, lines in ((7000, 4320), (3000, 2160), (2300, 1440), (1700, 1080), (1100, 720)) if width >= least), 480)
+		return lines, lines
+	if re.search(r"(?i)(?<![a-z0-9])8k(?![a-z0-9])", name):
+		return 4320, 4320
+	if UHD_PATTERN.search(name):
+		return 2160, 2160
+	if FULL_HD_PATTERN.search(name):
+		return 1080, 1080
+	if re.search(r"(?i)remux", name):
+		return 1080, 2160
+	if re.search(r"(?i)(?<![a-z0-9])sd(?![a-z0-9])", name):
+		return 480, 480
+	return None
 
 
-def resolution_rank(name):
-	"""How good the resolution a name states is: 0 when it states none or one
-	that cannot be compared ("mHD"), since the old copy is not given up for a
-	release that only looks better, and one that states a worse one always is"""
-	if not name:
-		return 0
-	# Read from the name itself: parse_metadata fills the field with "BDRemux"
-	# or "Remux" when the release says so, losing the 2160p it also says
-	match = RESOLUTION_PATTERN.search(name)
-	return RESOLUTION_HEIGHTS.get(match.group(1).lower(), 0) if match else 0
+def torrent_resolution(torrent):
+	"""The resolution of a torrent: the one its name states or, when it states
+	none (a library that only writes "Loki S02 (2023)"), its biggest video's"""
+	found = resolution_range(torrent.name)
+	if found is None:
+		videos = sorted((size, path) for path, size, _ in torrent.files if is_video_file(path) and not is_sample_file(path))
+		found = resolution_range(videos[-1][1].rsplit("/", 1)[-1]) if videos else None
+	return found or (0, 0)
 
 
 def replace_targets(torrent):
@@ -5093,15 +5145,18 @@ def replace_targets(torrent):
 		suggested = torrent.name
 	try:
 		key = replace_key(torrent.name)
-		rank = resolution_rank(torrent.name)
 		named, similar = [], []
 		for other in client.get_torrents():
 			if str(other.id) == str(torrent.id):
 				continue
 			if suggested != torrent.name and name_key(other.name) == name_key(suggested):
 				named.append(other)
+			elif name_key(other.name) == name_key(torrent.name) or not other.is_finished:
+				# The very same release in another folder (a cross-seed) is no
+				# older copy, and one still downloading was asked for too
+				continue
 			elif key is not None and replace_key(other.name) == key and same_series_year(other.name, torrent.name) \
-					and resolution_rank(other.name) <= rank:
+					and same_part(other.name, torrent.name):
 				similar.append(other)
 		# The ones with the name first: if there are any, those are the copies
 		# this one replaces. Otherwise the ones that are the same thing under
@@ -5128,6 +5183,11 @@ def replace_targets(torrent):
 	# And one already going away with another torrent is not offered twice
 	previous = [t for t in holders if t is not None and t.files and not share_data(t, torrent) and video_count(t) <= videos
 				and not pending_replaces.involved(t.id)]
+	if not named:
+		# Only looking alike, it has to be a video too (not the soundtrack nor
+		# the book of the film), and no better than what would take its place
+		least = torrent_resolution(torrent)[0]
+		previous = [t for t in previous if video_count(t) > 0 and torrent_resolution(t)[1] <= least]
 	return (suggested, previous) if previous else (None, [])
 
 
@@ -5177,7 +5237,7 @@ def replace_torrents(torrent, previous, suggested):
 		return (None if isinstance(e, PermanentTorrentError) else False), get_text("REPLACE_FAILED", html.escape(str(e)))
 	debug(f"Replaced {', '.join(t.name for t in previous)} with {torrent.name}")
 	wait_until_removed([t.id for t in previous])
-	if not suggested:
+	if not suggested or suggested == torrent.name:
 		return True, get_text("REPLACED_KEPT_NAME", removed)
 	lines = [get_text("REPLACED", html.escape(suggested), removed)]
 	try:
@@ -5708,7 +5768,7 @@ def show_replace(chat_id, message_id, torrent_id, confirm):
 		edit_message(chat_id, message_id, get_text("TORRENT_NOT_FOUND"), close_markup())
 		return
 	suggested, previous = replace_targets(torrent)
-	completed = get_text("NOTIFY_COMPLETED", html.escape(torrent.name))
+	completed = completed_text(torrent)
 	if not previous:
 		edit_message(chat_id, message_id, f"{completed}\n\n{get_text('REPLACE_NOTHING')}")
 	elif not confirm:
@@ -5716,7 +5776,10 @@ def show_replace(chat_id, message_id, torrent_id, confirm):
 	else:
 		items = "\n".join(get_text("REPLACE_ITEM", html.escape(t.name), html.escape(t.download_dir or ""), sizeof_fmt(t.total_size))
 						for t in previous)
-		text = get_text("REPLACE_CONFIRM", items, html.escape(torrent.name), html.escape(suggested))
+		if suggested == torrent.name:
+			text = get_text("REPLACE_CONFIRM_KEEPS", items, html.escape(torrent.name), size_and_dir(torrent))
+		else:
+			text = get_text("REPLACE_CONFIRM", items, html.escape(torrent.name), html.escape(suggested), size_and_dir(torrent))
 		if replace_wait(previous)[0] > 0:
 			# Not deleted on confirming: said before it is asked
 			text += f"\n\n{get_text('REPLACE_CONFIRM_LATER', replace_when(torrent, previous)[0])}\n{replace_later_hint(torrent, previous)}"
@@ -5746,15 +5809,25 @@ def replace_confirmed(torrent, only):
 	return schedule_and_tell(full, previous, suggested)
 
 
+def size_and_dir(torrent):
+	"""Where a torrent is and how big, as the notices tell it"""
+	return get_text("TORRENT_WHERE", html.escape(torrent.download_dir or ""), sizeof_fmt(torrent.total_size))
+
+
+def completed_text(torrent):
+	"""The completion notice, before whatever goes with it"""
+	return f"{get_text('NOTIFY_COMPLETED', html.escape(torrent.name or ''))}\n{size_and_dir(torrent)}"
+
+
 def replace_offer(torrent, suggested, previous=None):
 	"""The completion notice of a torrent that can replace another, with the
 	buttons that do it or leave both. When the copies it would replace have a
 	name of their own (see replace_by_name) they are told as they are called"""
 	if previous and not replace_by_name(previous, suggested):
-		offer = get_text("REPLACE_OFFER_NAMED", ", ".join(html.escape(t.name) for t in previous))
+		offer = get_text("REPLACE_OFFER_NAMED", names_text([t.name for t in previous]))
 	else:
 		offer = get_text("REPLACE_OFFER", html.escape(suggested))
-	text = f"{get_text('NOTIFY_COMPLETED', html.escape(torrent.name))}\n{offer}"
+	text = f"{completed_text(torrent)}\n{offer}"
 	markup = InlineKeyboardMarkup()
 	markup.row(InlineKeyboardButton(get_text("BUTTON_REPLACE"), callback_data=build_call("replace", torrent.id)),
 			InlineKeyboardButton(get_text("BUTTON_REPLACE_SKIP"), callback_data=build_call("replaceSkip", torrent.id)))
@@ -5786,7 +5859,7 @@ def handle_completed(torrent):
 	notify_on = bot_settings.get("notify_completed")
 	if notify_on:
 		count_usage("auto_notify_completed")
-	text = get_text("NOTIFY_COMPLETED", html.escape(torrent.name))
+	text = completed_text(torrent)
 	if not replace_enabled():
 		if notify_on:
 			notify(text)
@@ -5811,7 +5884,7 @@ def handle_completed(torrent):
 			notify(f"{text}\n\n{replace_previous(torrent.id, only=[str(t.id) for t in previous])}")
 		else:
 			notify(f"{text}\n\n{schedule_and_tell(torrent, previous, suggested)}")
-	elif previous:
+	elif previous and notify_on:
 		offer_text, markup = replace_offer(torrent, suggested, previous)
 		notify(offer_text, reply_markup=markup)
 	elif notify_on:
@@ -7934,9 +8007,11 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 			# A torrent gone since then still has its name in the notice
 			torrent = client.get_torrent(args[0])
 			if torrent is not None:
-				edit_message(chat_id, message_id, get_text("NOTIFY_COMPLETED", html.escape(torrent.name)))
+				edit_message(chat_id, message_id, completed_text(torrent))
 			elif message_html:
-				edit_message(chat_id, message_id, "\n".join(message_html.split("\n")[:2]))
+				# The notices of before did not tell where it is, in the third line
+				lines = message_html.split("\n")
+				edit_message(chat_id, message_id, "\n".join(lines[:3 if lines[2:] and lines[2].startswith("📂") else 2]))
 
 		elif command == "replaceOk":
 			ctx = get_action_context(args[0], "r")
@@ -7952,7 +8027,7 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 			if torrent is None:
 				edit_message(chat_id, message_id, get_text("TORRENT_NOT_FOUND"), close_markup())
 				return
-			completed = get_text("NOTIFY_COMPLETED", html.escape(torrent.name))
+			completed = completed_text(torrent)
 			edit_message(chat_id, message_id, f"{completed}\n\n{get_text('REPLACING')}")
 			edit_message(chat_id, message_id, f"{completed}\n\n{replace_confirmed(torrent, set(ctx['previous']))}")
 

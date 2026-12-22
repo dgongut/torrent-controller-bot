@@ -261,6 +261,45 @@ def run(label, settings):
 			client.remove_torrents([new.id], delete_data=True)
 		bot.bot_settings.set("replace_min_seed_days", 0)
 
+		# A copy under another name is offered, never replaced on its own, and one
+		# that has its name already is not renamed onto itself
+		bot.bot_settings.set("auto_rename", True)
+		bot.bot_settings.set("auto_replace", True)
+		bot.bot_settings.set("notify_completed", True)
+		def seeded(name, seed, folder):
+			data, info_hash = make_torrent(name, [([f"{name}.mkv"], 200000)], seed=seed, write_to=os.path.join(written, folder))
+			os.chmod(os.path.join(written, folder), 0o777)
+			client.add_torrent(torrent_data=data, download_dir=f"{data_dir}/{folder}")
+			complete = lambda: (lambda t: t if t and t.is_finished and t.status == TorrentStatus.SEEDING else None)(client.get_torrent(info_hash))
+			if not wait_for(complete, 25):
+				client.verify_torrent(info_hash)
+			return wait_for(complete, 40)
+		for new_name, old_name in (("Live Review Film (1999) - 1080p", "Live Review Film (1999) - mHD"),
+								("T2 - Live Review Show - 1080p", "Live Review Show S02 (2001)"),
+								("Live Review Same (1999) - 1080p", "Live Review Same (1999) - 1080p")):
+			old, new = seeded(old_name, 31, "library"), seeded(new_name, 32, "fresh")
+			check(f"[{label}] both copies are seeding: {new_name}", (bool(old), bool(new)), (True, True))
+			if not old or not new:
+				continue
+			states = bot.poll_torrents(None)
+			states[str(new.id)]["finished"] = False
+			sent.clear()
+			bot.poll_torrents(states)
+			offered = [c for text, markup in sent for c in callbacks(markup) if c.startswith("replace|")]
+			check(f"[{label}] only a copy under another name is offered: {new_name}", len(offered), 0 if new_name == old_name else 1)
+			check(f"[{label}] and none is deleted on its own", client.get_torrent(old.id) is not None, True)
+			if offered:
+				bot.dispatch_callback(CHAT_ID, 1, 1, offered[0])
+				bot.dispatch_callback(CHAT_ID, 1, 1, next(c for c in callbacks(sent[-1][1]) if c.startswith("replaceOk|")))
+				check(f"[{label}] confirmed, it goes with its data", bool(wait_for(lambda: client.get_torrent(old.id) is None
+					and not os.path.exists(os.path.join(written, "library", old_name)))), True)
+				kept = client.get_torrent(new.id)
+				check(f"[{label}] and the new one stays as it was", (kept.name if kept else None, os.path.exists(os.path.join(written, "fresh", new_name))), (new_name, True))
+				check(f"[{label}] which is told", bot.get_text("REPLACED_KEPT_NAME", "").split("\n")[0] in sent[-1][0], True)
+			client.remove_torrents([t.id for t in (old, new) if client.get_torrent(t.id)], delete_data=True)
+		for setting in ("auto_rename", "auto_replace"):
+			bot.bot_settings.set(setting, False)
+
 	# A recheck of a complete torrent is not announced twice
 	if os.environ.get("TCB_LIVE_DATA"):
 		big, big_hash = make_big_torrent()

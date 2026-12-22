@@ -267,13 +267,18 @@ def new_id():
 	return f"{next(_ids):040x}"
 
 
+SIZES = {}  # name -> size of the last torrent made with it
+
+
 def movie(name=MOVIE_NAME, progress=10.0, error="", size=1000, torrent_id=None):
+	SIZES[name] = size
 	return TorrentInfo(id=torrent_id or new_id(), name=name, status=TorrentStatus.DOWNLOADING, progress=progress,
 					total_size=size, download_dir="/downloads", error_message=error,
 					files=[(name, size, progress >= 100)])
 
 
 def series(name=SERIES_NAME, progress=10.0, error="", torrent_id=None):
+	SIZES[name] = 801
 	files = [(f"{name}/Show.Name.S02E01.1080p.mkv", 400, False),
 			(f"{name}/Show.Name.S02E01.1080p.es.srt", 1, False),
 			(f"{name}/Show.Name.S02E02.1080p.mkv", 400, False)]
@@ -337,8 +342,10 @@ def external_header(torrent):
 	return bot.get_text("NOTIFY_EXTERNAL_ADDED", bot.html.escape(torrent.name), bot.html.escape(torrent.download_dir))
 
 
-def completed_text(name):
-	return bot.get_text("NOTIFY_COMPLETED", bot.html.escape(name))
+def completed_text(name, directory="/downloads"):
+	"""The completion notice of a torrent made by movie() or series()"""
+	where = bot.get_text("TORRENT_WHERE", directory, bot.sizeof_fmt(SIZES.get(name, 1000)))
+	return f"{bot.get_text('NOTIFY_COMPLETED', bot.html.escape(name))}\n{where}"
 
 
 def error_text(name, message):
@@ -1338,7 +1345,7 @@ t = CLIENT.put(movie())
 states = poll(states)
 check("an external torrent whose new name is taken keeps its name", CLIENT.torrents[t.id].name, MOVIE_NAME)
 check("and that is told even with the add notification off",
-	bot.get_text("ADD_AUTO_RENAME_DUPLICATE", bot.html.escape(MOVIE_RENAMED)) in "".join(texts()), True)
+	bot.get_text("REPLACE_HINT_ASK", bot.html.escape(MOVIE_RENAMED)) in "".join(texts()), True)
 
 # Names and paths are HTML in the message
 fresh(notify_external=True)
@@ -1502,7 +1509,7 @@ def offer_text(name, suggested):
 
 def named_offer_text(name, olds):
 	"""The offer of a replacement whose old copy is called something else"""
-	return f"{completed_text(name)}\n{bot.get_text('REPLACE_OFFER_NAMED', ', '.join(bot.html.escape(old) for old in olds))}"
+	return f"{completed_text(name)}\n{bot.get_text('REPLACE_OFFER_NAMED', bot.names_text(olds))}"
 
 
 def old_copy(name=MOVIE_RENAMED, directory="/media/old"):
@@ -1567,7 +1574,7 @@ states = poll(None)
 t = CLIENT.put(movie())
 states = poll(states)
 check("the automatic rename does not take a name another has in other capitals",
-	(CLIENT.torrents[t.id].name, bot.get_text("ADD_AUTO_RENAME_DUPLICATE", bot.html.escape(MOVIE_RENAMED)) in "".join(texts())), (MOVIE_NAME, True))
+	(CLIENT.torrents[t.id].name, bot.get_text("REPLACE_HINT_ASK", bot.html.escape(MOVIE_RENAMED)) in "".join(texts())), (MOVIE_NAME, True))
 check("nor do accents written in another way make a name new",
 	bot.name_key("Am\u00e9lie") == bot.name_key("AME\u0301LIE"), True)
 
@@ -1772,7 +1779,7 @@ text, markup = confirm(markup)
 check("confirming replaces the pack named after its library", removals(), [("remove_torrents", [old.id], True)])
 check("and it takes the suggested name", CLIENT.torrents[new.id].name, SERIES_RENAMED)
 
-# Lo que vio la revisión independiente de la PR
+# A torrent already renamed when it was added, and how good a copy is
 fresh(auto_rename=True, auto_replace=True)
 old = old_copy(name="Some Movie (2030) - mHD.mkv")
 new = CLIENT.put(movie(name=MOVIE_RENAMED))
@@ -1781,9 +1788,9 @@ check("a torrent the bot already renamed still offers the copy under another nam
 	[named_offer_text(MOVIE_RENAMED, [old.name])])
 check("and deletes nothing on its own", removals(), [])
 
-check("a 2160p BDRemux is still a 2160p", bot.resolution_rank("Some Movie (2030) - 2160p BDRemux.mkv"), 2160)
-check("8K is above 4K", bot.resolution_rank("Some Movie (2030) - 8K.mkv") > bot.resolution_rank("Some Movie (2030) - 2160p.mkv"), True)
-check("a 1080p Remux states 1080p", bot.resolution_rank("Some Movie (2030) - 1080p Remux.mkv"), 1080)
+check("a 2160p BDRemux is still a 2160p", bot.resolution_range("Some Movie (2030) - 2160p BDRemux.mkv"), (2160, 2160))
+check("8K is above 4K", bot.resolution_range("Some Movie (2030) - 8K.mkv") > bot.resolution_range("Some Movie (2030) - 2160p.mkv"), True)
+check("a 1080p Remux states 1080p", bot.resolution_range("Some Movie (2030) - 1080p Remux.mkv"), (1080, 1080))
 fresh(auto_rename=True, auto_replace=True)
 old_copy(name="Some Movie (2030) - 2160p BDRemux.mkv")
 new = CLIENT.put(movie())
@@ -1808,7 +1815,7 @@ check("a special is a season like any other", bot.replace_key("Show.Name.S00E01.
 check("and pairs with the one the library named", bot.replace_key("Show.Name.S00E01.1080p.WEB-DL") == bot.replace_key("Show Name (2030) - S00E01 - 1080p.mkv"), True)
 check("no copies at all is not a replacement by name", bot.replace_by_name([], MOVIE_RENAMED), False)
 
-# La carrera que vio Muse: el de nombre exacto desaparece entre el cálculo y el borrado
+# The copy with the exact name goes away between looking for it and deleting it
 fresh(auto_rename=True, auto_replace=True)
 exact = old_copy(name=MOVIE_RENAMED)
 other = old_copy(name="Some Movie (2030) - mHD.mkv")
@@ -1837,6 +1844,103 @@ check("a copy that only shares what it is does not take the place of one that is
 check("and it is still there", other.id in CLIENT.torrents, True)
 
 
+# --- What is not the same thing, however alike the parser reads it ---
+def pairs(new_name, old_name, old_files=None, new_files=None, progress=100.0, **settings):
+	"""The story of new_name finishing with old_name in the manager, in another
+	folder: the names it offers to replace, checking nothing goes on its own"""
+	fresh(**dict(dict(auto_rename=True, auto_replace=True), **settings))
+	old = movie(name=old_name, progress=progress)
+	old.download_dir = "/media/old"
+	if old_files:
+		old.files = [(f"{old_name}/{path}", 400, True) for path in old_files]
+	CLIENT.put(old)
+	new = movie(name=new_name)
+	if new_files:
+		new.files = [(f"{new_name}/{path}", 400, False) for path in new_files]
+	CLIENT.put(new)
+	finish(new, poll(None))
+	check(f"nothing is deleted on its own: {new_name} / {old_name}", removals(), [])
+	if texts() == [named_offer_text(new_name, [old_name])]:
+		return True
+	check(f"without an offer it is a plain notice: {new_name} / {old_name}", texts(), [completed_text(new_name)])
+	return False
+
+
+for name in (MOVIE_RENAMED, "Show.S04.Vol.1.1080p.NF.WEB-DL", MOVIE_NAME):
+	check(f"the same release in another folder is no older copy: {name}", pairs(name, name), False)
+
+for new_name, old_name in (
+		("Show.S04.Vol.2.1080p.NF.WEB-DL", "Show.S04.Vol.1.1080p.NF.WEB-DL"),
+		("Show.S01E05.Part.2.1080p.mkv", "Show.S01E05.Part.1.720p.mkv"),
+		("Movie.2000.CD2.DVDRip.avi", "Movie.2000.CD1.DVDRip.avi"),
+		("The.Late.Show.2024.01.15.1080p.mkv", "The.Late.Show.2024.01.16.1080p.mkv"),
+		("Formula.1.2024.Monaco.Grand.Prix.1080p.mkv", "Formula.1.2024.Spain.Grand.Prix.1080p.mkv"),
+		("Some.Movie.2030.1080p.BluRay.mkv", "Some Movie (2030) Extras 1080p.mkv"),
+		("Кин.2.2018.1080p.mkv", "Война 2 2018 720p.mkv")):
+	check(f"{old_name} is not an older {new_name}", pairs(new_name, old_name), False)
+check("a title in another alphabet still pairs with itself", pairs("Кин.2.2018.1080p.mkv", "Кин 2 (2018) - 720p.mkv"), True)
+check("the soundtrack of a film is not a copy of it", pairs(MOVIE_NAME, "Some Movie (2030) FLAC", ["01.flac", "02.flac"]), False)
+check("nor is a copy still downloading", pairs(MOVIE_NAME, "Some Movie (2030) - 720p.mkv", progress=40.0), False)
+check("what a media manager writes of its own does not hide the film",
+	[pairs(MOVIE_NAME, f"Some Movie (2030) {tag} - 720p.mkv") for tag in ("{imdb-tt1375666}", "[tmdbid-27205]")], [True, True])
+
+# --- How good each copy is ---
+for name, expected in (("Movie.2020.4K.Remastered.1080p.BluRay.mkv", (1080, 1080)), ("Movie.2020.UHD.BluRay.1080p.mkv", (1080, 1080)),
+		("Movie.2020.4K.Remastered.BluRay.mkv", None), ("Movie.2020.UHD.BluRay.mkv", (2160, 2160)), ("Movie (2020) - 4K.mkv", (2160, 2160)),
+		("Movie (2020) - BDRemux.mkv", (1080, 2160)), ("Movie 2020 UHDRemux.mkv", (2160, 2160)), ("Movie 2020 3840x2160.mkv", (2160, 2160)),
+		("Movie 2020 1920x800.mkv", (1080, 1080)), ("Movie 2020 1440p.mkv", (1440, 1440)), ("Movie 2020 m1080p.mkv", (1080, 1080)),
+		("Movie (2020) - mHD.mkv", None), ("Movie (2020).mkv", None), (None, None)):
+	check(f"the resolution of {name}", bot.resolution_range(name), expected)
+for new_name, old_name, expected in (
+		("Some.Movie.2030.4K.Remastered.1080p.mkv", "Some Movie (2030) - 2160p.mkv", False),
+		("Some.Movie.2030.720p.WEB.mkv", "Some Movie (2030) - BDRemux.mkv", False),
+		("Some Movie (2030) - BDRemux.mkv", "Some Movie (2030) - 720p.mkv", True),
+		(MOVIE_NAME, "Some Movie 2030 3840x2160.mkv", False), (MOVIE_NAME, "Some Movie 2030 1440p.mkv", False)):
+	check(f"{new_name} is offered to replace {old_name}", pairs(new_name, old_name), expected)
+check("a library that does not write the resolution is told by its files",
+	[pairs("Loki.2021.S02.1080p.WEB-DL", "Loki S02 (2023)", [f"Loki - S02E01 - {height}.mkv"], ["Loki.S02E01.1080p.mkv"])
+		for height in ("2160p", "720p")], [False, True])
+
+# --- The names the default templates of a series give, the season in front ---
+for raw, library in (("Loki.2021.S02.1080p.WEB-DL", "Loki S02 (2023)"), ("Loki.2021.S02E03.1080p.WEB-DL", "Loki (2021) - S02E03 - 720p")):
+	renamed = bot.parse_name(raw)
+	check(f"{renamed} is what {raw} is", bot.replace_key(renamed), bot.replace_key(raw))
+	check(f"renamed on being added, it is still offered: {renamed}", pairs(renamed, library, ["a.mkv"], ["a.mkv"]), True)
+	check("and so is the copy that was", pairs(raw.replace("1080p", "2160p"), renamed, ["a.mkv"], ["a.mkv"]), True)
+
+# --- Telling it ---
+fresh(auto_rename=True, auto_replace=True, notify_completed=False)
+old_copy(name="Some Movie (2030) - 720p.mkv")
+new = CLIENT.put(movie())
+finish(new, poll(None))
+check("with the completion notice off there is no offer either", (texts(), removals()), ([], []))
+
+fresh(auto_rename=True)
+old = old_copy(name="Some Movie (2030) - 720p.mkv")
+new = CLIENT.put(movie(name=MOVIE_RENAMED))
+finish(new, poll(None))
+EDITS.clear()
+bot.dispatch_callback(1, 100, 1, bot.build_call("replace", new.id))
+text, markup = EDITS[-1]
+check("one that has its name already is not said to change it", text.endswith(bot.get_text("REPLACE_CONFIRM_KEEPS", "", MOVIE_RENAMED).split("\n")[-1]), True)
+text, markup = confirm(markup)
+check("nor renamed", (removals(), renames()), ([("remove_torrents", [old.id], True)], []))
+check("nor told so", bot.get_text("REPLACED_KEPT_NAME", "").split("\n")[0] in text, True)
+
+fresh(auto_rename=True)
+nameless = old_copy(name="x")
+nameless.name = None
+new = CLIENT.put(movie())
+finish(new, poll(None))
+check("a torrent with no name does not take the notice away", texts(), [completed_text(new.name)])
+
+fresh(auto_rename=True)
+olds = [old_copy(name=f"Some Movie (2030) - {height}.mkv") for height in ("720p", "480p", "mHD")]
+new = CLIENT.put(movie())
+finish(new, poll(None))
+check("several copies are told in one line", texts(), [f"{completed_text(new.name)}\n" + bot.get_text("REPLACE_OFFER_NAMED", bot.names_text([t.name for t in olds]))])
+
+
 # The add tells what will happen once it finishes
 for auto_replace, notify_completed, expected in ((False, True, "REPLACE_HINT_ASK"), (True, True, "REPLACE_HINT_AUTO"),
 												(True, False, "REPLACE_HINT_AUTO"), (False, False, None)):
@@ -1844,10 +1948,9 @@ for auto_replace, notify_completed, expected in ((False, True, "REPLACE_HINT_ASK
 	fresh(auto_rename=True, auto_replace=auto_replace, notify_completed=notify_completed)
 	old_copy()
 	lines = bot.auto_rename_lines(CLIENT.put(movie()))
-	duplicate = bot.get_text("ADD_AUTO_RENAME_DUPLICATE", MOVIE_RENAMED)
-	check(f"{label} the add tells the duplicate", duplicate in lines, True)
-	hints = [line for line in lines if line in (bot.get_text("REPLACE_HINT_ASK"), bot.get_text("REPLACE_HINT_AUTO"))]
-	check(f"{label} and what will happen when it finishes", hints, [bot.get_text(expected)] if expected else [])
+	check(f"{label} the add tells in one line what will happen when it finishes, or that it keeps its name", lines,
+		[bot.get_text(expected or "ADD_AUTO_RENAME_DUPLICATE", MOVIE_RENAMED)])
+	check(f"{label} which is no warning", "⚠️" in "".join(lines), False)
 
 # The buttons under the notice
 def press(*parts):
@@ -1865,6 +1968,7 @@ old = old_copy()
 new = CLIENT.put(movie())
 text, markup = press("replace", new.id)
 check("the confirmation names what is deleted", bot.html.escape(old.name) in text and old.download_dir in text, True)
+check("and where each one is and how big, to compare them", (bot.size_and_dir(old) in text, bot.size_and_dir(new) in text), (True, True))
 check("and the name the new one takes", bot.html.escape(MOVIE_RENAMED) in text and bot.html.escape(new.name) in text, True)
 check("it confirms or goes back", [buttons(markup)[0][:len("replaceOk|r")], buttons(markup)[1]], ["replaceOk|r", f"replaceNo|{new.id}"])
 ok_call = buttons(markup)[0]
@@ -1901,7 +2005,10 @@ check("pressed again later it still offers to replace", [buttons(markup)[0][:len
 del CLIENT.torrents[new.id]
 EDITS.clear()
 bot.dispatch_callback(1, 100, 1, bot.build_call("replaceSkip", new.id), message_html=offer_text(MOVIE_NAME, MOVIE_RENAMED))
-check("a torrent gone keeps its name in the notice", EDITS[-1], (completed_text(MOVIE_NAME), None))
+check("a torrent gone keeps its name in the notice, and where it was", EDITS[-1], (completed_text(MOVIE_NAME), None))
+EDITS.clear()
+bot.dispatch_callback(1, 100, 1, bot.build_call("replaceSkip", new.id), message_html=offer_text(MOVIE_NAME, MOVIE_RENAMED).replace("\n" + bot.get_text("TORRENT_WHERE", "/downloads", bot.sizeof_fmt(1000)), ""))
+check("and in a notice of before, which did not tell where", EDITS[-1], (bot.get_text("NOTIFY_COMPLETED", MOVIE_NAME), None))
 # The previous one went away in between: confirming does nothing
 fresh()
 old = old_copy()
@@ -2019,7 +2126,7 @@ fresh(auto_rename=True, auto_replace=True)
 minimum(7)
 old_copy()
 lines = bot.auto_rename_lines(CLIENT.put(movie()))
-check("the add tells that the replacement waits for the seeding", bot.get_text("REPLACE_HINT_AUTO_MIN", bot.days_text(7)) in lines, True)
+check("the add tells that the replacement waits for the seeding", lines, [bot.get_text("REPLACE_HINT_AUTO_MIN", MOVIE_RENAMED, bot.days_text(7))])
 
 # The clocks: the seeding time of the manager, else since it finished, else since it was scheduled
 now = time.time()
@@ -2781,7 +2888,7 @@ old_copy()
 new = CLIENT.put(movie())
 switch_off()
 lines = bot.auto_rename_lines(CLIENT.get_torrent(new.id))
-check("off, the add promises no replacement", [line for line in lines if line in (bot.get_text("REPLACE_HINT_ASK"), bot.get_text("REPLACE_HINT_AUTO"))], [])
+check("off, the add promises no replacement", lines, [bot.get_text("ADD_AUTO_RENAME_DUPLICATE", MOVIE_RENAMED)])
 finish(new, poll(None))
 check("off, a download that could replace another is only told as completed", (texts(), MARKUPS, removals()), ([completed_text(new.name)], [None], []))
 fresh(auto_rename=True, auto_replace=True)
