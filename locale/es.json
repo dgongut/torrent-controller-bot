@@ -405,6 +405,7 @@
 	"REPLACE_HINT_AUTO": "🔁 Cuando termine la descarga sustituirá al anterior",
 	"REPLACE_HINT_ASK": "🔁 Cuando termine la descarga te ofreceré sustituir al anterior",
 	"REPLACE_OFFER": "♻️ Ya hay un torrent llamado <b>$1</b>",
+	"REPLACE_OFFER_NAMED": "♻️ Hay una copia con otro nombre: <b>$1</b>",
 	"BUTTON_REPLACE": "🔁 Sustituir el anterior",
 	"BUTTON_REPLACE_SKIP": "❌ No sustituir",
 	"REPLACE_CONFIRM": "🔁 <b>¿Sustituir el anterior?</b>\nSe borrará con sus datos:\n$1\n\n🧲 <b>$2</b>\n✨ pasará a llamarse <b>$3</b>",
