@@ -33,7 +33,7 @@ import pending_replaces
 import telemetry
 import tracker_limits
 
-VERSION = "1.17.0"
+VERSION = "1.17.1"
 
 if LANGUAGE.lower() not in ("es", "en"):
 	error("LANGUAGE only can be ES/EN")
