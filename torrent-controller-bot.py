@@ -23,7 +23,7 @@ from telebot.types import InlineKeyboardButton
 from telebot.types import InlineKeyboardMarkup
 from logger import debug, error, mask_library_log, mask_tracebacks, warning
 from message_queue import MessageQueue, describe_error
-from name_parser import FIELD_ALIASES, DEFAULT_MOVIE_TEMPLATE, DEFAULT_SERIES_TEMPLATE, DEFAULT_SEASON_PACK_TEMPLATE, SUBTITLE_EXTENSIONS, TemplateError, VALID_EXTENSIONS, companion_subtitle_name, is_sample_file, series_auto_dir, series_dir_candidates, series_identity, suggest_file_name, suggest_folder_name, suggest_name, validate_template
+from name_parser import FIELD_ALIASES, DEFAULT_MOVIE_TEMPLATE, DEFAULT_SERIES_TEMPLATE, DEFAULT_SEASON_PACK_TEMPLATE, SUBTITLE_EXTENSIONS, TemplateError, VALID_EXTENSIONS, comparable_text, companion_subtitle_name, is_sample_file, parse_metadata, series_auto_dir, series_dir_candidates, series_identity, suggest_file_name, suggest_folder_name, suggest_name, validate_template
 from torrent_clients import DuplicateTorrentError, RestartRequiredError, expected_torrent_ids, FILE_HIGH, FILE_LOW, FILE_NORMAL, FILE_SKIP, PermanentTorrentError, RATIO_MODE_GLOBAL, RATIO_MODE_NONE, RATIO_MODE_TORRENT, TorrentClientError, TorrentStatus, client_class, content_root, create_client, LazyClient
 import auto_mover
 from add_queue import AddQueue, MAX_AGE as ADD_QUEUE_MAX_AGE
@@ -5004,18 +5004,109 @@ def files_unknown(torrent):
 	return not torrent.files and (torrent.total_size or 0) > 0
 
 
+def replace_key(name):
+	"""What names two copies of the same thing share: a film is its title and
+	its year (without it two films with the same title would be the same one),
+	a series is its title, its season and its episode when it is a single one,
+	so an episode only pairs with the same episode and a season pack with
+	another pack. Without the quality and the rest the suggested name carries:
+	the copy a library renamed ("Origen (2010) - mHD.mkv") and the release
+	that supersedes it ("Origen (2010) - 1080p.mkv") are the same film whatever
+	their names say. None when it cannot be read"""
+	try:
+		metadata = parse_metadata(name)
+	except TemplateError:
+		return None
+	title = comparable_text(metadata.get("title") or "")
+	if not title:
+		return None
+	if metadata.get("is_series"):
+		identity = series_identity(name)
+		if identity is None or identity["season"] in (None, ""):
+			return None
+		episode = str(metadata.get("episode_number") or "")
+		return ("series", identity["key"], identity["season"], episode.zfill(2) if episode.isdigit() else episode)
+	year = str(metadata.get("year") or "")
+	if not year:
+		return None
+	return ("movie", title, year)
+
+
+def replace_by_name(previous, suggested):
+	"""Whether the copies that would go carry the name the new one takes: only
+	those are replaced without asking. The ones paired by what they are, under
+	another name, are always offered for confirmation, since two editions of
+	the same film can share a title and a year"""
+	return bool(previous) and bool(suggested) and all(name_key(t.name) == name_key(suggested) for t in previous)
+
+
+def same_series_year(a, b):
+	"""Whether two series names can be the same series as far as their year
+	goes: a library names a season with its own year and a release with the
+	first of the series ("Loki S02 (2023)" and "Loki 2021 S02 ..." are the
+	same one), but two series of one title decades apart are two series
+	("Doctor Who (1963)" and "Doctor.Who.2005"). Two years and no more are
+	the same series"""
+	try:
+		first, second = series_identity(a), series_identity(b)
+	except TemplateError:
+		return True
+	years = []
+	for identity in (first, second):
+		year = str((identity or {}).get("year") or "")
+		years.append(int(year) if year.isdigit() else None)
+	return years[0] is None or years[1] is None or abs(years[0] - years[1]) <= 2
+
+
+RESOLUTION_HEIGHTS = {"8k": 4320, "4320p": 4320, "4k": 2160, "uhd": 2160, "2160p": 2160, "1080p": 1080, "1080i": 1080,
+	"720p": 720, "576p": 576, "480p": 480, "sd": 480}
+RESOLUTION_PATTERN = re.compile(r"(?i)(?<![a-z0-9])(8k|4320p|4k|uhd|2160p|1080p|1080i|720p|576p|480p|sd)(?![a-z0-9])")
+
+
+def resolution_rank(name):
+	"""How good the resolution a name states is: 0 when it states none or one
+	that cannot be compared ("mHD"), since the old copy is not given up for a
+	release that only looks better, and one that states a worse one always is"""
+	if not name:
+		return 0
+	# Read from the name itself: parse_metadata fills the field with "BDRemux"
+	# or "Remux" when the release says so, losing the 2160p it also says
+	match = RESOLUTION_PATTERN.search(name)
+	return RESOLUTION_HEIGHTS.get(match.group(1).lower(), 0) if match else 0
+
+
 def replace_targets(torrent):
 	"""What torrent would replace: (its suggested name, the other torrents that
-	already have that name). A torrent sharing any file with it never is one,
-	since deleting its data would delete this download too, and neither is one
-	whose files are still unknown. Returns (None, []) when there is nothing"""
+	already have that name, or that are the same film or series under another
+	name). A torrent sharing any file with it never is one, since deleting its
+	data would delete this download too, and neither is one whose files are
+	still unknown. Returns (None, []) when there is nothing"""
 	if not client.supports_rename:
 		return None, []
 	suggested = parse_name(torrent.name)
-	if not suggested or suggested == torrent.name:
-		return None, []
+	if not suggested:
+		# A torrent the bot renamed when it was added already carries the name
+		# it would be given: it is still the copy of what the library holds
+		# under another name, and only what it is can tell
+		if replace_key(torrent.name) is None:
+			return None, []
+		suggested = torrent.name
 	try:
-		holders = [t for t in client.get_torrents() if name_key(t.name) == name_key(suggested) and str(t.id) != str(torrent.id)]
+		key = replace_key(torrent.name)
+		rank = resolution_rank(torrent.name)
+		named, similar = [], []
+		for other in client.get_torrents():
+			if str(other.id) == str(torrent.id):
+				continue
+			if suggested != torrent.name and name_key(other.name) == name_key(suggested):
+				named.append(other)
+			elif key is not None and replace_key(other.name) == key and same_series_year(other.name, torrent.name) \
+					and resolution_rank(other.name) <= rank:
+				similar.append(other)
+		# The ones with the name first: if there are any, those are the copies
+		# this one replaces. Otherwise the ones that are the same thing under
+		# another name, always offered to confirm, never replaced on their own
+		holders = named or similar
 		if not holders:
 			return None, []
 		# Managers list torrents without their files
@@ -5621,7 +5712,7 @@ def show_replace(chat_id, message_id, torrent_id, confirm):
 	if not previous:
 		edit_message(chat_id, message_id, f"{completed}\n\n{get_text('REPLACE_NOTHING')}")
 	elif not confirm:
-		edit_message(chat_id, message_id, *replace_offer(torrent, suggested))
+		edit_message(chat_id, message_id, *replace_offer(torrent, suggested, previous))
 	else:
 		items = "\n".join(get_text("REPLACE_ITEM", html.escape(t.name), html.escape(t.download_dir or ""), sizeof_fmt(t.total_size))
 						for t in previous)
@@ -5655,10 +5746,15 @@ def replace_confirmed(torrent, only):
 	return schedule_and_tell(full, previous, suggested)
 
 
-def replace_offer(torrent, suggested):
+def replace_offer(torrent, suggested, previous=None):
 	"""The completion notice of a torrent that can replace another, with the
-	buttons that do it or leave both"""
-	text = f"{get_text('NOTIFY_COMPLETED', html.escape(torrent.name))}\n{get_text('REPLACE_OFFER', html.escape(suggested))}"
+	buttons that do it or leave both. When the copies it would replace have a
+	name of their own (see replace_by_name) they are told as they are called"""
+	if previous and not replace_by_name(previous, suggested):
+		offer = get_text("REPLACE_OFFER_NAMED", ", ".join(html.escape(t.name) for t in previous))
+	else:
+		offer = get_text("REPLACE_OFFER", html.escape(suggested))
+	text = f"{get_text('NOTIFY_COMPLETED', html.escape(torrent.name))}\n{offer}"
 	markup = InlineKeyboardMarkup()
 	markup.row(InlineKeyboardButton(get_text("BUTTON_REPLACE"), callback_data=build_call("replace", torrent.id)),
 			InlineKeyboardButton(get_text("BUTTON_REPLACE_SKIP"), callback_data=build_call("replaceSkip", torrent.id)))
@@ -5705,15 +5801,18 @@ def handle_completed(torrent):
 			notify(text)
 		return
 	suggested, previous = replace_targets(torrent) if notify_on or auto_replace_enabled() else (None, [])
-	if previous and auto_replace_enabled():
+	if previous and auto_replace_enabled() and replace_by_name(previous, suggested):
 		count_usage("auto_replace")
 		# Told even with the notice off: data was deleted, or is going to be
 		if replace_wait(previous)[0] <= 0:
-			notify(f"{text}\n\n{replace_previous(torrent.id)}")
+			# only the copies that made it a replacement by name: if one of them
+			# has gone by the time it is looked at again, another copy that only
+			# shares what it is must not take its place without being asked
+			notify(f"{text}\n\n{replace_previous(torrent.id, only=[str(t.id) for t in previous])}")
 		else:
 			notify(f"{text}\n\n{schedule_and_tell(torrent, previous, suggested)}")
 	elif previous:
-		offer_text, markup = replace_offer(torrent, suggested)
+		offer_text, markup = replace_offer(torrent, suggested, previous)
 		notify(offer_text, reply_markup=markup)
 	elif notify_on:
 		notify(text)

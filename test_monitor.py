@@ -1500,6 +1500,11 @@ def offer_text(name, suggested):
 	return f"{completed_text(name)}\n{bot.get_text('REPLACE_OFFER', bot.html.escape(suggested))}"
 
 
+def named_offer_text(name, olds):
+	"""The offer of a replacement whose old copy is called something else"""
+	return f"{completed_text(name)}\n{bot.get_text('REPLACE_OFFER_NAMED', ', '.join(bot.html.escape(old) for old in olds))}"
+
+
 def old_copy(name=MOVIE_RENAMED, directory="/media/old"):
 	"""The torrent already in the manager with the name the new one should take"""
 	old = movie(name=name, progress=100.0)
@@ -1673,6 +1678,164 @@ for rename_files in (False, True):
 	if rename_files:
 		kinds = [c[0] for c in renames()]
 		check(f"{label} the contents go before the torrent", kinds.index("rename_torrent"), len(kinds) - 1)
+
+# The same film under another name: a library renamed by a media manager (or a
+# name written with another quality, as the template does) carries no "1080p".
+# Such a copy is offered, never replaced on its own, even with the automatic
+# replacement on: two editions of the same film share a title and a year
+def confirm(markup):
+	"""Pressing the button that confirms the replacement shown"""
+	ok = [b for b in buttons(markup) if b.startswith("replaceOk|")][0]
+	EDITS.clear()
+	bot.dispatch_callback(1, 100, 1, ok)
+	return EDITS[-1]
+
+
+fresh(auto_rename=True, auto_replace=True)
+old = old_copy(name="Some Movie (2030) - mHD.mkv")
+new = CLIENT.put(movie())
+finish(new, poll(None))
+check("a copy named with another quality is offered to", texts(), [named_offer_text(MOVIE_NAME, [old.name])])
+check("and is not replaced on its own", (removals(), CLIENT.torrents[new.id].name), ([], MOVIE_NAME))
+check("with the buttons to replace it or not", buttons(MARKUPS[0]), [f"replace|{new.id}", f"replaceSkip|{new.id}"])
+EDITS.clear()
+bot.dispatch_callback(1, 100, 1, bot.build_call("replace", new.id))
+text, markup = EDITS[-1]
+check("its confirmation names the copy it would delete", bot.html.escape(old.name) in text and old.download_dir in text, True)
+check("asking deletes nothing yet", removals(), [])
+text, markup = confirm(markup)
+check("confirming deletes it with its data", removals(), [("remove_torrents", [old.id], True)])
+check("the new one takes the suggested name", CLIENT.torrents[new.id].name, MOVIE_RENAMED)
+check("and the notice names the copy that went, since its name said something else", text,
+	f"{completed_text(MOVIE_NAME)}\n\n" + bot.get_text("REPLACED", bot.html.escape(MOVIE_RENAMED),
+		bot.get_text("REPLACED_OLD_NAMED", bot.html.escape(old.name), bot.sizeof_fmt(old.total_size), bot.html.escape(old.download_dir))))
+
+# The same film is not the same year, nor the same name with another resolution,
+# nor the same film when not even the year can be read
+fresh(auto_rename=True, auto_replace=True)
+old_copy(name="Some Movie (2029) - 1080p.mkv")
+new = CLIENT.put(movie())
+finish(new, poll(None))
+check("another year is another film", (removals(), texts()), ([], [completed_text(new.name)]))
+fresh(auto_rename=True, auto_replace=True)
+old_copy(name="Some Movie (2030) - 2160p.mkv")
+new = CLIENT.put(movie())
+finish(new, poll(None))
+check("a better copy under another name is not given up for a worse one", (removals(), texts()), ([], [completed_text(new.name)]))
+fresh(auto_rename=True, auto_replace=True)
+old_copy(name="Some Movie (2030) - 720p.mkv")
+new = CLIENT.put(movie())
+finish(new, poll(None))
+check("a worse one under another name is offered to", texts(), [named_offer_text(MOVIE_NAME, ["Some Movie (2030) - 720p.mkv"])])
+check("still not replaced on its own", removals(), [])
+fresh(auto_rename=True, auto_replace=True)
+old_copy(name="Some Movie - mHD.mkv")
+new = CLIENT.put(movie())
+finish(new, poll(None))
+check("a film with no year in its name is not paired by what it is", (removals(), texts()), ([], [completed_text(new.name)]))
+
+# What a series is told apart by: its title, its season and, when it is one, its episode
+check("a film name and a series name are never the same thing", bot.replace_key("Some Movie (2030)") != bot.replace_key(SERIES_NAME), True)
+check("a series keeps its title and its season, not the year the library gave it",
+	bot.replace_key("Show Name S02 (2030)") == bot.replace_key(SERIES_NAME), True)
+check("another season is another series", bot.replace_key("Show Name S02 (2030)") != bot.replace_key("Show.Name.S01.1080p.WEB-DL"), True)
+check("an episode is told apart by its number", bot.replace_key("Show.Name.S02E01.1080p.WEB-DL") != bot.replace_key("Show.Name.S02E02.1080p.WEB-DL"), True)
+check("the same episode of another season is another episode",
+	bot.replace_key("Show.Name.S02E01.1080p.WEB-DL") != bot.replace_key("Show.Name.S01E01.1080p.WEB-DL"), True)
+check("and a season pack is not one of its episodes",
+	bot.replace_key(SERIES_NAME) != bot.replace_key("Show.Name.S02E01.1080p.WEB-DL"), True)
+check("a number written with a leading zero is the same episode",
+	bot.replace_key("Show.Name.S02E01.1080p.WEB-DL") == bot.replace_key("Show.Name.S02E1.1080p.WEB-DL"), True)
+
+fresh(auto_rename=True, auto_replace=True)
+old = series(name="Show.Name.S02E01.1080p.WEB-DL", progress=100.0)
+old.files = [("Show.Name.S02E01.1080p.WEB-DL/Show.Name.S02E01.1080p.mkv", 400, True)]
+CLIENT.put(old)
+new = CLIENT.put(series(name="Show.Name.S02E02.1080p.WEB-DL"))
+new.files = [("Show.Name.S02E02.1080p.WEB-DL/Show.Name.S02E02.1080p.mkv", 400, False)]
+CLIENT.put(new)
+finish(new, poll(None))
+check("another episode of the same season never replaces the one before it", (removals(), texts()), ([], [completed_text(new.name)]))
+
+# A series held under the name a media manager gave it: offered, not replaced
+fresh(auto_rename=True, auto_replace=True)
+old = series(name="Show Name S02 (2030)", progress=100.0)
+CLIENT.put(old)
+new = CLIENT.put(series())
+finish(new, poll(None))
+check("the season pack is offered the one named after its library", texts(), [named_offer_text(SERIES_NAME, [old.name])])
+check("and is not replaced on its own either", removals(), [])
+EDITS.clear()
+bot.dispatch_callback(1, 100, 1, bot.build_call("replace", new.id))
+text, markup = EDITS[-1]
+text, markup = confirm(markup)
+check("confirming replaces the pack named after its library", removals(), [("remove_torrents", [old.id], True)])
+check("and it takes the suggested name", CLIENT.torrents[new.id].name, SERIES_RENAMED)
+
+# Lo que vio la revisión independiente de la PR
+fresh(auto_rename=True, auto_replace=True)
+old = old_copy(name="Some Movie (2030) - mHD.mkv")
+new = CLIENT.put(movie(name=MOVIE_RENAMED))
+finish(new, poll(None))
+check("a torrent the bot already renamed still offers the copy under another name", texts(),
+	[named_offer_text(MOVIE_RENAMED, [old.name])])
+check("and deletes nothing on its own", removals(), [])
+
+check("a 2160p BDRemux is still a 2160p", bot.resolution_rank("Some Movie (2030) - 2160p BDRemux.mkv"), 2160)
+check("8K is above 4K", bot.resolution_rank("Some Movie (2030) - 8K.mkv") > bot.resolution_rank("Some Movie (2030) - 2160p.mkv"), True)
+check("a 1080p Remux states 1080p", bot.resolution_rank("Some Movie (2030) - 1080p Remux.mkv"), 1080)
+fresh(auto_rename=True, auto_replace=True)
+old_copy(name="Some Movie (2030) - 2160p BDRemux.mkv")
+new = CLIENT.put(movie())
+finish(new, poll(None))
+check("a 2160p BDRemux is not given up for a 1080p", (removals(), texts()), ([], [completed_text(new.name)]))
+
+check("two series of one title far apart in years are two series",
+	bot.same_series_year("Show.Name.2005.S01E01.1080p.WEB-DL", "Show Name (1963) - S01E01 - 1080p"), False)
+check("the year a library puts on a season is not another series",
+	bot.same_series_year("Loki 2021 S02 1080p MAX WEB-DL", "Loki S02 (2023)"), True)
+fresh(auto_rename=True, auto_replace=True)
+old = series(name="Show Name (1963) - S01E01 - 1080p", progress=100.0)
+old.files = [("Show Name (1963) - S01E01 - 1080p/Show.Name.S01E01.1080p.mkv", 400, True)]
+CLIENT.put(old)
+new = series(name="Show.Name.2005.S01E01.1080p.WEB-DL")
+new.files = [("Show.Name.2005.S01E01.1080p.WEB-DL/Show.Name.2005.S01E01.1080p.mkv", 400, False)]
+CLIENT.put(new)
+finish(new, poll(None))
+check("an episode is not offered the namesake series of another year", (removals(), texts()), ([], [completed_text(new.name)]))
+
+check("a special is a season like any other", bot.replace_key("Show.Name.S00E01.1080p.WEB-DL"), ("series", "show name", 0, "01"))
+check("and pairs with the one the library named", bot.replace_key("Show.Name.S00E01.1080p.WEB-DL") == bot.replace_key("Show Name (2030) - S00E01 - 1080p.mkv"), True)
+check("no copies at all is not a replacement by name", bot.replace_by_name([], MOVIE_RENAMED), False)
+
+# La carrera que vio Muse: el de nombre exacto desaparece entre el cálculo y el borrado
+fresh(auto_rename=True, auto_replace=True)
+exact = old_copy(name=MOVIE_RENAMED)
+other = old_copy(name="Some Movie (2030) - mHD.mkv")
+new = CLIENT.put(movie())
+seen = {}
+real_previous = bot.replace_previous
+def spy(torrent_id, only=None):
+	seen["only"] = only
+	return real_previous(torrent_id, only=only)
+bot.replace_previous = spy
+finish(new, poll(None))
+bot.replace_previous = real_previous
+check("the automatic replacement is told which copies it compared", seen.get("only"), [str(exact.id)])
+check("so it deletes that one and the other stays", (removals(), other.id in CLIENT.torrents),
+	([("remove_torrents", [exact.id], True)], True))
+
+fresh(auto_rename=True, auto_replace=True)
+exact = old_copy(name=MOVIE_RENAMED)
+other = old_copy(name="Some Movie (2030) - mHD.mkv")
+new = CLIENT.put(movie())
+suggested, previous = bot.replace_targets(CLIENT.torrents[new.id])
+check("before the race the exact copy is the one to replace", [t.name for t in previous], [exact.name])
+CLIENT.torrents.pop(exact.id)
+bot.replace_previous(new.id, only=[str(t.id) for t in previous])
+check("a copy that only shares what it is does not take the place of one that is gone", removals(), [])
+check("and it is still there", other.id in CLIENT.torrents, True)
+
 
 # The add tells what will happen once it finishes
 for auto_replace, notify_completed, expected in ((False, True, "REPLACE_HINT_ASK"), (True, True, "REPLACE_HINT_AUTO"),

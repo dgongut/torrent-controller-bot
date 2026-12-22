@@ -405,6 +405,7 @@
 	"REPLACE_HINT_AUTO": "🔁 When the download finishes it will replace the previous one",
 	"REPLACE_HINT_ASK": "🔁 When the download finishes I will offer to replace the previous one",
 	"REPLACE_OFFER": "♻️ There is already a torrent named <b>$1</b>",
+	"REPLACE_OFFER_NAMED": "♻️ There is a copy under another name: <b>$1</b>",
 	"BUTTON_REPLACE": "🔁 Replace the previous one",
 	"BUTTON_REPLACE_SKIP": "❌ Do not replace",
 	"REPLACE_CONFIRM": "🔁 <b>Replace the previous one?</b>\nThis will be deleted with its data:\n$1\n\n🧲 <b>$2</b>\n✨ will be renamed to <b>$3</b>",
