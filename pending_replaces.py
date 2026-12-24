@@ -20,8 +20,10 @@ days and the bot restarts meanwhile:
 		"added": {id: when the manager says it was added}, of every torrent
 			in it: an id is not enough to know a torrent by, the same one
 			removed and added again has it too}}
-A new torrent has one replacement at most, an old one is in one at most, and
-no torrent is on both sides: schedule() is what keeps it so.
+A new torrent has one replacement at most and an old one is in one at most. A
+torrent can be on both sides, A replacing B while B replaces C, but a chain
+never comes back to where it started: schedule() is what keeps it so. When A
+replaces B before B has replaced C, C is left to A: see inherit().
 """
 
 import copy
@@ -136,18 +138,13 @@ def schedule(new_id, new_name, olds, name=None, added=None):
 	"""Writes down that new_id replaces olds, [(id, name)], taking name
 	afterwards (None keeps its own). added is {id: when it was added} of the
 	torrents in it. What new_id was already going to replace stays in it.
-	Returns the entry, or None when it cannot be: one of olds is already in
-	another replacement, on either side, or new_id is to be replaced itself"""
+	Returns the entry, or None when it cannot be: one of olds is already to be
+	replaced by another, or ends up replacing new_id itself"""
 	new_id = str(new_id)
 	olds = [(str(old_id), old_name) for old_id, old_name in olds if str(old_id) != new_id]
 	with _lock:
 		_load()
-		for other_id, other in _pending.items():
-			if new_id in other["old"]:
-				return None
-			if other_id != new_id and any(old_id in other["old"] for old_id, _ in olds):
-				return None
-		if not olds or any(old_id in _pending for old_id, _ in olds):
+		if not olds or not _free(new_id, [old_id for old_id, _ in olds]):
 			return None
 		before = _pending.get(new_id) or {"old": [], "old_names": {}, "added": {}}
 		old_names = dict(before["old_names"], **dict(olds))
@@ -157,6 +154,76 @@ def schedule(new_id, new_name, olds, name=None, added=None):
 		_pending[new_id] = entry
 		_save()
 		return copy.deepcopy(entry)
+
+
+def _free(new_id, old_ids):
+	"""Whether new_id can replace old_ids: no other torrent is to replace any
+	of them, and none of them ends up replacing new_id"""
+	for other_id, other in _pending.items():
+		if other_id != new_id and any(old_id in other["old"] for old_id in old_ids):
+			return False
+	return not any(new_id in below(old_id) for old_id in old_ids)
+
+
+def below(new_id):
+	"""Every torrent that goes away for new_id, at any step of its chain: what
+	it replaces, what those replace, and so on"""
+	with _lock:
+		_load()
+		found, look_at = set(), [str(new_id)]
+		while look_at:
+			for old_id in (_pending.get(look_at.pop()) or {"old": []})["old"]:
+				if old_id not in found:
+					found.add(old_id)
+					look_at.append(old_id)
+		return found
+
+
+def above(old_id):
+	"""Every torrent that old_id goes away for, at any step of its chain: the
+	one that replaces it, the one that replaces that, and so on"""
+	found = []
+	step = replaced_by(old_id)
+	while step is not None and step[0] not in found:
+		found.append(step[0])
+		step = replaced_by(step[0])
+	return found
+
+
+def set_name(new_id, name):
+	"""The name new_id takes once it has replaced its own, when it had none"""
+	with _lock:
+		_load()
+		entry = _pending.get(str(new_id))
+		if entry is not None and not entry["name"]:
+			entry["name"] = name
+			_save()
+
+
+def inherit(new_id, new_name, gone_ids, name=None, added=None):
+	"""new_id has replaced gone_ids: what those were still waiting to replace
+	is left to new_id, so it does not stay behind for good. name is the one
+	new_id takes afterwards. Returns {id: name} of what it inherits"""
+	new_id = str(new_id)
+	with _lock:
+		_load()
+		taken = [_pending.pop(str(gone_id)) for gone_id in gone_ids if str(gone_id) in _pending]
+		if not taken:
+			return {}
+		before = _pending.get(new_id) or {"old": [], "old_names": {}, "added": {}, "ts": 0}
+		inherited, dates = {}, dict(added or {})
+		for entry in taken:
+			inherited.update({old_id: entry["old_names"].get(old_id, "") for old_id in entry["old"] if old_id != new_id})
+			dates.update({old_id: date for old_id, date in entry["added"].items() if old_id in inherited})
+		entry = _clean({"old": before["old"] + [old_id for old_id in inherited if old_id not in before["old"]],
+						"name": name or before.get("name"), "new_name": new_name,
+						"old_names": dict(before["old_names"], **inherited),
+						# The latest of them: none is made to wait less than it had to
+						"ts": max([before["ts"]] + [entry["ts"] for entry in taken]), "added": dict(before["added"], **dates)})
+		if entry is not None:
+			_pending[new_id] = entry
+		_save()
+		return inherited
 
 
 def get(new_id):
@@ -182,11 +249,6 @@ def replaced_by(old_id):
 			if old_id in entry["old"]:
 				return new_id, copy.deepcopy(entry)
 	return None
-
-
-def involved(torrent_id):
-	"""Whether the torrent is in a scheduled replacement, on either side"""
-	return get(torrent_id) is not None or replaced_by(torrent_id) is not None
 
 
 def cancel(new_id):
@@ -239,7 +301,7 @@ def restore(new_id, entry):
 	one took its place meanwhile"""
 	with _lock:
 		_load()
-		if str(new_id) not in _pending and not any(involved(torrent_id) for torrent_id in [new_id] + entry["old"]):
+		if str(new_id) not in _pending and _free(str(new_id), entry["old"]):
 			_pending[str(new_id)] = entry
 			_save()
 

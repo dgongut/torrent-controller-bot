@@ -2644,6 +2644,13 @@ def typed(text):
 	return EDITS[-1] if EDITS else None
 
 
+def ask_to_replace(call):
+	"""Presses "replace another" down to its question: past the suggestions, when there are"""
+	shown = press(call)
+	to_type = next((c for c in buttons_of(shown) if command_of(c) == "rpType"), None)
+	return press(to_type) if to_type else shown
+
+
 def forget_replacements():
 	for new_id in bot_module.pending_replaces.entries():
 		bot_module.pending_replaces.cancel(new_id)
@@ -2659,7 +2666,7 @@ DETAIL_CALL = bot_module.build_call("info", TORRENT_ID, config.FILTER_ALL, 0)
 # none can replace another, deleting its data would delete them all
 bot_module.pending_inputs.clear()
 forget_replacements()
-bot_module.dispatch_callback(CHAT_ID, MESSAGE_ID, 1, next(c for c in buttons_of(press(DETAIL_CALL)) if command_of(c) == "rpAsk"))
+ask_to_replace(next(c for c in buttons_of(press(DETAIL_CALL)) if command_of(c) == "rpAsk"))
 refused = press(next(c for c in buttons_of(typed("some")) if command_of(c) == "rpPick"))
 check("a torrent sharing its files cannot be picked", (get_text("REPLACE_PICK_SHARED", "").split("<b>")[0] in refused[0], [command_of(c) for c in buttons_of(refused)]),
 	(True, ["info", "cerrar"]))
@@ -2687,14 +2694,14 @@ for label, profile in PROFILES.items():
 	check(f"{where} the torrent screen offers it, and nothing to call off", [command_of(c) for c in buttons_of(detail) if command_of(c) in ("rpAsk", "rpCancel")], ["rpAsk"])
 	check(f"{where} next to the delete button", [[command_of(b.callback_data) for b in row] for row in detail[1].keyboard][-2], ["rpAsk", "delete"])
 	EDITS.clear()
-	bot_module.dispatch_callback(CHAT_ID, MESSAGE_ID, 1, ask)
+	ask_to_replace(ask)
 	check(f"{where} it asks for the name of the one to replace", (bot_module.pending_inputs.get((CHAT_ID, 1)) or {}).get("action"), "replacePick")
 	check(f"{where} telling which torrent stays", bot_module.html.escape(bot_module.clamp_text(fake_torrent().name))[:40] in EDITS[-1][0], True)
 	found = typed("some")
 	picks = [c for c in buttons_of(found) if command_of(c) == "rpPick"]
 	check(f"{where} the answer brings the other torrents to pick from", len(picks), bot_module.REPLACE_PICK_MAX)
 	check(f"{where} saying the ones that do not fit", get_text("REPLACE_PICK_MORE", len(TORRENT_IDS) - 1 - bot_module.REPLACE_PICK_MAX) in found[0], True)
-	check(f"{where} with the way to search again, back and out", [command_of(c) for c in buttons_of(found)[-3:]], ["rpAsk", "info", "cerrar"])
+	check(f"{where} with the way to search again, back and out", [command_of(c) for c in buttons_of(found)[-3:]], ["rpType", "info", "cerrar"])
 	offered = bot_module.get_action_context(picks[0].split("|")[1], "p")["candidates"]
 	check(f"{where} never the torrent itself", TORRENT_ID in offered, False)
 	confirm = press(picks[0])
@@ -2723,7 +2730,13 @@ for label, profile in PROFILES.items():
 		[command_of(c) for c in buttons_of(detail) if command_of(c) in ("rpAsk", "rpCancel")], ["rpCancel"])
 	old_detail = press(bot_module.build_call("info", offered[1], config.FILTER_ALL, 0))
 	check(f"{where} the screen of the old one tells it too", get_text("INFO_REPLACED_BY", "", "").split(":")[0] in old_detail[0], True)
-	check(f"{where} and can call it off as well", [command_of(c) for c in buttons_of(old_detail) if command_of(c) in ("rpAsk", "rpCancel")], ["rpCancel"])
+	check(f"{where} and can call it off, or replace another itself", [command_of(c) for c in buttons_of(old_detail) if command_of(c) in ("rpAsk", "rpCancel")], ["rpCancel", "rpAsk"])
+	bot_module.pending_replaces.schedule(offered[1], fake_torrent(offered[1]).name, [(offered[2], fake_torrent(offered[2]).name)])
+	middle = press(bot_module.build_call("info", offered[1], config.FILTER_ALL, 0))
+	cancels = [c for c in buttons_of(middle) if command_of(c) in ("rpAsk", "rpCancel")]
+	check(f"{where} in the middle of a chain each side has its button", [command_of(c) for c in cancels], ["rpCancel", "rpCancel"])
+	press(cancels[0])
+	check(f"{where} the first calls off what it replaces", {k: v["old"] for k, v in bot_module.pending_replaces.entries().items()}, {TORRENT_ID: [offered[1]]})
 	detail = press(next(c for c in buttons_of(old_detail) if command_of(c) == "rpCancel"))
 	check(f"{where} calling it off forgets it", bot_module.pending_replaces.entries(), {})
 	check(f"{where} and the screen offers to replace again", [command_of(c) for c in buttons_of(detail) if command_of(c) in ("rpAsk", "rpCancel")], ["rpAsk"])
@@ -2744,7 +2757,7 @@ for label, profile in PROFILES.items():
 	# The same from a tracker filter, the longest there is
 	REJECTIONS.clear()
 	detail = press(bot_module.build_call("info", TORRENT_ID, tracker_filter(), 0))
-	bot_module.dispatch_callback(CHAT_ID, MESSAGE_ID, 1, next(c for c in buttons_of(detail) if command_of(c) == "rpAsk"))
+	ask_to_replace(next(c for c in buttons_of(detail) if command_of(c) == "rpAsk"))
 	found = typed("some")
 	confirm = press(next(c for c in buttons_of(found) if command_of(c) == "rpPick"))
 	press(buttons_of(confirm)[0])
@@ -2757,7 +2770,7 @@ bot_module.pending_inputs.clear()
 
 # Cancelling the question goes back to the torrent
 press(DETAIL_CALL)
-bot_module.dispatch_callback(CHAT_ID, MESSAGE_ID, 1, next(c for c in buttons_of(press(DETAIL_CALL)) if command_of(c) == "rpAsk"))
+ask_to_replace(next(c for c in buttons_of(press(DETAIL_CALL)) if command_of(c) == "rpAsk"))
 back = typed("/cancel")
 check("cancelling the question brings the torrent screen back", "rpAsk" in [command_of(c) for c in buttons_of(back)], True)
 

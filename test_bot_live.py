@@ -149,6 +149,67 @@ def wait_for(condition, seconds=20):
 	return condition()
 
 
+def run_chain(label, bot, sent, written, data_dir):
+	"""A replaces B, B replaces C and C replaces D, each with its own days
+	seeded: B goes first, and what it was waiting for is left to A. The days
+	are made up on top of the manager, which cannot be told how long a torrent
+	has seeded: everything else is the manager"""
+	client, links = bot.client, []
+	for number, name in enumerate("ABCD"):
+		full = f"Live.Chain.{name}.{2001 + number}"
+		data, info_hash = make_torrent(full, [([f"{full}.mkv"], 200000)], seed=40 + number, write_to=written)
+		client.add_torrent(torrent_data=data, download_dir=data_dir)
+		complete = lambda: (lambda t: t if t and t.is_finished and t.status == TorrentStatus.SEEDING else None)(client.get_torrent(info_hash))
+		if not wait_for(complete, 10):
+			client.verify_torrent(info_hash)
+		links.append(wait_for(complete, 40))
+	check(f"[{label}] the chain is seeding", [bool(link) for link in links], [True] * 4)
+	if not all(links):
+		return
+	a, b, c, d = links
+	days = {b.id: 8, c.id: 1, d.id: 3}
+	get_torrent = client.get_torrent
+
+	def aged(torrent_id):
+		torrent = get_torrent(torrent_id)
+		if torrent is not None and torrent.id in days:
+			torrent.seeding_time = days[torrent.id] * 86400
+		return torrent
+
+	def scheduled():
+		return {new_id: entry["old"] for new_id, entry in bot.pending_replaces.entries().items()}
+
+	def left():
+		return [link.name[11] for link in links if get_torrent(link.id) is not None]
+
+	client.get_torrent = aged
+	try:
+		bot.bot_settings.set("replace_min_seed_days", 7)
+		states = bot.poll_torrents(None)
+		for new, old in ((c, d), (b, c)):
+			check(f"[{label}] {new.name} is scheduled to replace {old.name}", bool(bot.schedule_replace(new, [old])), True)
+		bot.dispatch_callback(CHAT_ID, 1, 1, bot.build_call("info", c.id, config.FILTER_ALL, 0))
+		print(f"--- [{label}] middle of the chain\n{sent[-1][0]}\n{[button.text for row in sent[-1][1].keyboard for button in row]}")
+		bot.schedule_replace(a, [b])
+		for step, (extra, expected, chain) in enumerate((
+				(0, ["A", "C", "D"], {a.id: [c.id], c.id: [d.id]}),
+				(4, ["A", "C"], {a.id: [c.id]}),
+				(2, ["A"], {}))):
+			for torrent_id in days:
+				days[torrent_id] += extra
+			bot._pending_recheck.clear()
+			sent.clear()
+			states = bot.poll_torrents(states)
+			wait_for(lambda: left() == expected)
+			check(f"[{label}] chain, step {step}", (left(), scheduled()), (expected, chain))
+			print(f"--- [{label}] step {step}\n" + "\n".join(text for text, _ in sent))
+		check(f"[{label}] only the data of the first one is left", bool(wait_for(lambda: [link.name[11] for link in links
+			if os.path.exists(os.path.join(written, link.name))] == ["A"])), True)
+	finally:
+		client.get_torrent = get_torrent
+	client.remove_torrents([a.id], delete_data=True)
+
+
 def run(label, settings):
 	bot, sent = load_bot(settings)
 	client = bot.client
@@ -230,6 +291,10 @@ def run(label, settings):
 			sent.clear()
 			bot.dispatch_callback(CHAT_ID, 1, 1, bot.build_call("info", new.id, config.FILTER_ALL, 0))
 			bot.dispatch_callback(CHAT_ID, 1, 1, next(c for c in callbacks(sent[-1][1]) if c.startswith("rpAsk|")))
+			suggested = [c for c in callbacks(sent[-1][1]) if c.startswith("rpPick|")]
+			names = [client.get_torrent(i).name for i in bot.get_action_context(suggested[0].split("|")[1], "p")["candidates"]] if suggested else []
+			check(f"[{label}] the one with a similar title is suggested at once", old.name in names, True)
+			bot.dispatch_callback(CHAT_ID, 1, 1, next(c for c in callbacks(sent[-1][1]) if c.startswith("rpType|")))
 			bot.handle_text(types.SimpleNamespace(text="old copy", chat=types.SimpleNamespace(id=CHAT_ID, type="private"),
 				from_user=types.SimpleNamespace(id=1), message_thread_id=None, is_topic_message=False, message_id=900,
 				entities=None, caption_entities=None, caption=None, document=None))
@@ -259,6 +324,7 @@ def run(label, settings):
 				(kept.name if kept else None, os.path.exists(os.path.join(written, new.name))), (new.name, True))
 			check(f"[{label}] and nothing is left scheduled", bot.pending_replaces.entries(), {})
 			client.remove_torrents([new.id], delete_data=True)
+		run_chain(label, bot, sent, written, data_dir)
 		bot.bot_settings.set("replace_min_seed_days", 0)
 
 		# A copy under another name is offered, never replaced on its own, and one
