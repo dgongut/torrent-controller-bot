@@ -1982,6 +1982,7 @@ finally:
 import importlib.util
 import time as real_time
 import auto_mover
+import rich_fake
 import torrent_clients
 
 dsm = nas()
@@ -2001,6 +2002,7 @@ _spec.loader.exec_module(bot)
 MOVER_SENT, MOVER_EDITS = [], []
 bot.bot.send_message = lambda chat_id, text, **k: (MOVER_SENT.append(text), types.SimpleNamespace(message_id=len(MOVER_SENT)))[1]
 bot.bot.edit_message_text = lambda text, chat_id, message_id, **k: MOVER_EDITS.append(text) or True
+rich_fake.install(bot)
 bot.AUTO_MOVER_WATCH_SECONDS = 0.01
 bot.AUTO_MOVER_SETTLE_SECONDS = 0
 
@@ -2048,6 +2050,8 @@ check("the mover: the task stays in the source with its data", (dsm.where(left),
 check("the mover: it is told as not moved, with why", (bot.get_text("MOVER_FAILED", bot.get_text("MOVER_TORRENTS_ONE")) in MOVER_SENT[-1], "already exists" in MOVER_SENT[-1]), (True, True))
 check("the mover: and turned off", bot.bot_settings.get("auto_mover"), False)
 
+
+check("every rich message was one Telegram takes, with the same text and buttons and none cut", rich_fake.PROBLEMS[:5], [])
 
 if FAILED:
 	print(f"{len(FAILED)} FAILED:\n")

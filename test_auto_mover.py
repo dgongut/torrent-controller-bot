@@ -28,6 +28,7 @@ import config
 config.CONFIG_PATH = tempfile.mkdtemp()  # Never touch the real /config
 
 import auto_mover
+import rich_fake
 import torrent_clients
 from torrent_clients import PermanentTorrentError, TorrentStatus
 from torrent_clients.base import TorrentInfo
@@ -275,6 +276,7 @@ def fake_edit_message_text(text, chat_id, message_id, **kwargs):
 
 bot.bot.send_message = fake_send_message
 bot.bot.edit_message_text = fake_edit_message_text
+rich_fake.install(bot)
 DELETED = []  # Ids of the messages the bot deleted
 bot.bot.delete_message = lambda chat_id, message_id, *a, **k: DELETED.append(message_id) or True
 bot.AUTO_MOVER_WATCH_SECONDS = 0.005
@@ -289,7 +291,7 @@ def callbacks_of(markup):
 
 
 def labels_of(markup):
-	return [button.text for row in markup.keyboard for button in row]
+	return [rich_fake.label(button) for row in markup.keyboard for button in row]
 
 
 def press(call):
@@ -353,7 +355,7 @@ def where(*torrent_ids):
 
 # --- The settings screen -----------------------------------------------------
 
-check("the main screen has a row for it, off", T("SETTINGS_ROW_MOVER", "❌") in labels_of(bot.build_settings("main")[1]), True)
+check("the main screen has a row for it, off", T("SETTINGS_ROW_MOVER") in labels_of(bot.build_settings("main")[1]), True)
 
 text, markup = bot.build_settings("mover")
 calls = callbacks_of(markup)
@@ -456,7 +458,7 @@ fresh(500)
 screen = press(bot.build_call("toggleSetting", "auto_mover"))
 check("the switch turns it on", bot.auto_mover_enabled(), True)
 check("and the screen says there is nothing to do yet", T("MOVER_STATUS_OK") in screen[0], True)
-check("the main row tells it is on", T("SETTINGS_ROW_MOVER", "✅") in labels_of(bot.build_settings("main")[1]), True)
+check("the main row tells it is on", "✅ " + T("SETTINGS_ROW_MOVER") in labels_of(bot.build_settings("main")[1]), True)
 check("and so do the statistics, as a yes or no", bot.collect_telemetry_metrics()["auto_mover"], True)
 STATE["free"]["/ssd"] = 10 * GB
 check("short of space, the screen warns that it is about to move", T("MOVER_STATUS_DUE") in bot.build_settings("mover")[0], True)
@@ -501,14 +503,14 @@ fresh(35, move="later")
 moves = tick(wait=False)
 check("the order is given", moves, [(["a", "c"], "/media/PELICULAS"), (["b"], "/media/SERIES/Lost")])
 time.sleep(0.3)  # Well past the grace: a torrent being moved is not taken as failed
-check("while the manager moves, the move is not over", bot._auto_mover_job[0], {"count": 3})
+check("while the manager moves, the move is not over", bot._auto_mover_job[0]["count"], 3)
 check("nor told as done", T("MOVER_DONE", T("MOVER_TORRENTS", 3), bot.sizeof_fmt(90 * GB), "/ssd", "/media") in EDITS[-1][0], False)
 check("another pass orders nothing", tick(wait=False), [])
 check("a pass asked by hand says how many are on their way", bot.mover_outcome_text(bot.auto_mover_plan(force=True)), T("MOVER_BUSY", T("MOVER_TORRENTS", 3)))
 check("and so does the screen of the rule", T("MOVER_BUSY", T("MOVER_TORRENTS", 3)) in bot.build_settings("mover")[0], True)
 arrive("/media/PELICULAS", "a", "c")
 time.sleep(0.05)
-check("not until the last one is there", bot._auto_mover_job[0], {"count": 3})
+check("not until the last one is there", bot._auto_mover_job[0]["count"], 3)
 arrive("/media/SERIES/Lost", "b")
 check("then it is over", job_over(), True)
 check("and told", T("MOVER_DONE", T("MOVER_TORRENTS", 3), bot.sizeof_fmt(90 * GB), "/ssd", "/media") in EDITS[-1][0], True)
@@ -752,10 +754,13 @@ before = len(EDITS)
 screen = press(bot.build_call("moverRun"))
 check("moving now does not wait for the minimum", CALLS, [(["a"], "/media/PELICULAS"), (["b"], "/media/SERIES/Lost")])
 check("and works with the switch off", settings.get("auto_mover"), False)
-# The notice of the move is all there is to see: the menu the button was on goes
-check("the menu goes away, the notice of the move stays", (MESSAGE_ID in DELETED, [T("MOVER_MOVING_WAIT") in text for text, _markup in EDITS[before:]]), (True, [True]))
-screen = press(bot.build_call("moverRun"))
-check("pressed again while moving, it says so", screen[0], T("MOVER_BUSY", T("MOVER_TORRENTS", 2)))
+# The notice of the move is all there is to see: it takes the place of the menu
+check("the notice of the move takes the place of the menu", (MESSAGE_ID in DELETED, [T("MOVER_MOVING_WAIT") in text for text, _markup in EDITS[before:]]), (False, [True]))
+check("a second tap leaves the notice as it is", press(bot.build_call("moverRun")), None)
+EDITS.clear()
+bot.dispatch_callback(1, MESSAGE_ID + 50, 1, bot.build_call("moverRun"))
+screen = EDITS[-1]
+check("pressed on another message while moving, it says so", screen[0], T("MOVER_BUSY", T("MOVER_TORRENTS", 2)))
 arrive("/media/PELICULAS", "a")
 arrive("/media/SERIES/Lost", "b")
 job_over()
@@ -810,6 +815,8 @@ listing = bot.mover_listing(failed, reasons={"x": "no room", "y": "no permission
 check("what failed for the same reason goes together, with the reason once",
 	[line.strip().replace("<i>", "").replace("</i>", "") for line in listing if "Movie" not in line], ["no room", "no permission"])
 check("in that order", ["Movie.x" in listing[0], "Movie.z" in listing[1], "Movie.y" in listing[3]], [True, True, True])
+
+check("every rich message was one Telegram takes, with the same text and buttons and none cut", rich_fake.PROBLEMS[:5], [])
 
 if FAILED:
 	print("\n\n".join(FAILED))

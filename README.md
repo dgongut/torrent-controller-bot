@@ -39,7 +39,7 @@ Lleva el control de tu gestor de torrents desde un único lugar.
 - ✅ Quitar del gestor los torrents que dejan de compartir al llegar a su límite (de ratio o de tiempo compartiendo), sin tocar los ficheros descargados, con aviso opcional (desactivado por defecto)
 - ✅ Descarga automática sin preguntar la carpeta, que se puede elegir
 - ✅ Renombrado automático al añadir un torrent, opcionalmente también de las subcarpetas y archivos que contiene y de los torrents añadidos fuera del bot (activable desde los ajustes)
-- ✅ Sustituir una versión anterior: si el nombre de una descarga ya lo tiene otro torrent, al terminar te ofrece borrar el anterior (con sus datos), o lo hace solo. También a mano desde la ficha, y esperando a que lleve unos días compartiendo
+- ✅ Sustituir una versión anterior: si añades algo que ya tenías, te ofrece borrar el anterior (con sus datos) cuando termine la descarga, o lo hace solo. También a mano desde la ficha, y esperando a que lleve unos días compartiendo
 - ✅ Carpeta de la serie: un episodio nuevo se ofrece (o va directo, si lo activas) a la carpeta donde ya tienes los anteriores, y una serie nueva puede ir a su propia carpeta
 - ✅ Mover automático: cuando la carpeta de descargas se queda sin espacio, mueve los torrents más antiguos a otra carpeta con la misma estructura (por ejemplo de un SSD a los discos)
 - ✅ Aviso si el torrent que añades puede no caber en el disco
@@ -57,6 +57,9 @@ Actualmente soporta **Transmission**, **qBittorrent**, **Deluge** y **Download S
 <!-- dockerhub:only
 📦 Código fuente, incidencias y documentación completa en [GitHub](https://github.com/dgongut/torrent-controller-bot).
 -->
+
+> [!IMPORTANT]
+> Los botones van dentro de los mensajes, algo que Telegram añadió a finales de agosto de 2026: usa una app de Telegram actualizada. Una más antigua no los mostrará.
 
 ## Crear tu bot de Telegram
 
@@ -146,27 +149,41 @@ Detalles a tener en cuenta:
 
 ## Sustituir una versión anterior
 
-Si descargas algo que ya tenías (una copia mejor de la misma película, por ejemplo), el renombrado automático no lo renombra porque su nombre ya lo tiene el torrent antiguo, y te lo avisa al añadirlo. Cuando la descarga termina, el aviso de completado trae el botón 🔁 **Sustituir el anterior**: tras confirmarlo, el bot borra el torrent antiguo **con sus datos** y renombra el nuevo al nombre que le tocaba (y sus subcarpetas y archivos, si el renombrado automático los incluye).
-
-```
-✅ Descarga completada
-🧲 Weapons (2025) 1080p NF WEB-DL DD+5.1 AV1-HDZ.mkv
-♻️ Ya hay un torrent llamado Weapons (2025) - 1080p.mkv
-      [🔁 Sustituir el anterior]  [❌ No sustituir]
-```
-
-❌ **No sustituir** deja los dos torrents como están y el aviso como un aviso de completado normal, sin botones.
+Si añades algo que ya tenías (una copia mejor de la misma película, por ejemplo), el mensaje de añadir te lo dice y te pregunta si quieres sustituirlo.
 
 <!-- dockerhub:skip -->
-El torrent antiguo no tiene que llamarse exactamente como el nuevo: si una biblioteca renombró la copia (una película que se llama `Origen (2010) - mHD.mkv` junto a una descarga `1080p`, o una serie a la que se le puso el año de la biblioteca) se reconoce como la misma y se ofrece sustituirla. Dos series del mismo título cuyos años difieren en más de dos no se emparejan (otro año es otra serie: `Doctor Who (1963)` no es `Doctor.Who.2005`), aunque el año que la biblioteca puso a una temporada no cuenta (`Loki S02 (2023)` sí es `Loki 2021 S02`), y los especiales (temporada 0) se emparejan como cualquier otra temporada. Esa oferta **nunca se hace sola**, ni con la sustitución automática activada: se confirma con el botón. El automático queda solo para la copia que se llama igual que el nombre que tomaría la nueva. No se ofrece una copia con mejor resolución que la nueva (un `2160p` junto a una descarga `1080p`; si el nombre no la dice, se mira en el de su vídeo), ni una que aún se está descargando, ni lo que solo se parece: otro volumen o parte, un programa de otra fecha, la banda sonora o los extras. Y como la oferta viaja en el aviso de descarga completada, sin ese aviso no la hay.
+```
+✅ Añadido Weapons (2025) 1080p NF WEB-DL DD+5.1 AV1-HDZ.mkv
+📂 /downloads
+
+🔁 ¿Sustituye a uno que ya tienes?
+🗑️ Weapons (2025) - 1080p.mkv
+📂 /media/peliculas · 💾 3,1GiB
+Si dices que sí, lo borraré con sus datos cuando termine la descarga. Hasta entonces no se toca nada.
+      [🔁 Sustituir el anterior]  [👌 Mantener ambos]
+```
 <!-- /dockerhub:skip -->
 
-Con **«Sustituir sin preguntar si el nombre ya existe»** (en Ajustes → Sustitución, con el renombrado automático) lo hace solo al terminar la descarga y te cuenta lo que ha borrado. Nunca se sustituye un torrent que comparte ficheros con el nuevo, porque borrar sus datos borraría también la descarga nueva. Tampoco sustituye nada una descarga de la que has dejado archivos sin bajar, ni una con menos vídeos que el torrent anterior: no es una copia completa de lo que borraría. Y la confirmación borra exactamente lo que lista, aunque mientras tanto aparezca otro torrent con ese nombre.
+- 🔁 **Sustituir el anterior** la deja programada. Cuando la descarga termina, el bot borra el torrent antiguo **con sus datos** y renombra el nuevo al nombre que le tocaba (y sus subcarpetas y archivos, si el renombrado automático los incluye). Hasta entonces se puede anular desde la ficha.
+- 👌 **Mantener ambos** deja los dos torrents como están, y no se vuelve a preguntar.
+<!-- dockerhub:skip -->
+- **Si no contestas**, la pregunta pasa al aviso de descarga completada (el mensaje de añadir se queda sin ella), y ahí se confirma antes de borrar. También pregunta solo al terminar cuando al añadir no se podía saber: con un magnet, del que aún no se conocen los archivos, o con un torrent añadido fuera del bot.
+<!-- /dockerhub:skip -->
+
+<!-- dockerhub:skip -->
+El torrent antiguo no tiene que llamarse exactamente como el nuevo: si una biblioteca renombró la copia (una película que se llama `Origen (2010) - mHD.mkv` junto a una descarga `1080p`, o una serie a la que se le puso el año de la biblioteca) se reconoce como la misma y se ofrece sustituirla. Dos series del mismo título cuyos años difieren en más de dos no se emparejan (otro año es otra serie: `Doctor Who (1963)` no es `Doctor.Who.2005`), aunque el año que la biblioteca puso a una temporada no cuenta (`Loki S02 (2023)` sí es `Loki 2021 S02`), y los especiales (temporada 0) se emparejan como cualquier otra temporada. Esa oferta **nunca se hace sola**, ni con la sustitución automática activada: se confirma con el botón. El automático queda solo para la copia que se llama igual que el nombre que tomaría la nueva. No se ofrece una copia con mejor resolución que la nueva (un `2160p` junto a una descarga `1080p`; si el nombre no la dice, se mira en el de su vídeo), ni una que aún se está descargando, ni lo que solo se parece: otro volumen o parte, un programa de otra fecha, la banda sonora o los extras. Con el aviso de descarga completada desactivado solo se pregunta al añadir.
+<!-- /dockerhub:skip -->
+
+Con **«Sustituir sin preguntar si el nombre ya existe»** (en Ajustes → Sustitución, con el renombrado automático) lo hace solo al terminar la descarga y te cuenta lo que ha borrado. Nunca se sustituye un torrent que comparte ficheros con el nuevo, porque borrar sus datos borraría también la descarga nueva. Tampoco sustituye nada una descarga de la que has dejado archivos sin bajar (aunque los quites después de haber dicho que sí), ni una con menos vídeos que el torrent anterior: no es una copia completa de lo que borraría. Y la confirmación borra exactamente lo que lista, aunque mientras tanto aparezca otro torrent con ese nombre.
 
 <!-- dockerhub:skip -->
 ### Apagarla
 
-Si no quieres que el bot sustituya nada, apaga **«Sustitución activada»** en **Ajustes → 🔁 Sustitución**. Apagada, ni se ofrece ni se hace ninguna sustitución (tampoco sin preguntar), y el botón 🔁 **Sustituir a otro** no sale en las fichas. Lo que ya estuviera programado no se pierde ni se hace: queda en pausa, se puede anular, y sigue su curso al volver a encenderla.
+Si no quieres que el bot sustituya nada, apaga **«Permitir la sustitución»** en **Ajustes → 🔁 Sustitución**. Apagada, ni se ofrece ni se hace ninguna sustitución (tampoco sin preguntar), y el botón 🔁 **Sustituir a otro** no sale en las fichas. Lo que ya estuviera programado no se pierde ni se hace: queda en pausa, se puede anular, y sigue su curso al volver a encenderla.
+
+### Apagar solo las sugerencias
+
+Si prefieres que el bot no te proponga sustituciones, apaga **«Sugerir sustituciones»** en **Ajustes → 🔁 Sustitución**. No lo preguntará ni al añadir ni al terminar, pero sigues teniendo 🔁 **Sustituir a otro** en las fichas, y la automática si la tienes activada.
 
 ### Tiempo mínimo compartiendo
 

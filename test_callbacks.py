@@ -29,6 +29,7 @@ os.environ.setdefault("LOCALE_PATH", os.path.join(REPO, "locale"))
 import config
 config.CONFIG_PATH = tempfile.mkdtemp()  # Never touch the real /config
 
+import rich_fake
 import torrent_clients
 from torrent_clients import TorrentStatus
 from torrent_clients.base import SessionSummary, TorrentInfo
@@ -268,6 +269,31 @@ def unbalanced_tags(text):
 	return bool(stack)
 
 
+# Colors only where they say something: red deletes and nothing else does,
+# green confirms or marks what is on, blue is what the bot suggests, with the wand
+# or the stars, and the rest have none
+DELETE_KEYS = ("BUTTON_DELETE", "BUTTON_DELETE_KEEP_DATA", "BUTTON_DELETE_WITH_DATA", "BUTTON_MASS_DELETE", "BUTTON_TRACKER_LIMITS_DELETE")
+CONFIRM_KEYS = ("BUTTON_CONFIRM", "BUTTON_REPLACE_CONFIRM")
+WRONG_STYLES = set()  # (command, text, style) of every button painted in a color that is not its own
+STYLED_COMMANDS = {"danger": set(), "success": set(), "primary": set(), None: set()}  # The commands of the buttons seen in each color
+
+
+def record_styles(markup):
+	"""Looks at the color of every button of every screen the tests paint"""
+	if markup is None or not hasattr(markup, "keyboard"):
+		return
+	deletes = {bot_module.get_text(key) for key in DELETE_KEYS}
+	confirms = {bot_module.get_text(key) for key in CONFIRM_KEYS}
+	exits = {bot_module.get_text(key) for key in ("BUTTON_BACK", "BUTTON_CLOSE", "BUTTON_CANCEL")}
+	for button in (b for row in markup.keyboard for b in row):
+		command, style = (button.callback_data or "").split("|")[0], button.style
+		STYLED_COMMANDS[style].add(command)
+		if (style == "primary") != button.text.startswith(("🪄", "✨")) or (style == "danger") != (button.text in deletes or command == "favDirDel") \
+				or (button.text in confirms and style != "success") or (button.text in exits and style is not None) \
+				or "✅" in button.text.replace(f"✅ {bot_module.get_text('STATUS_COMPLETED')}", ""):
+			WRONG_STYLES.add((command, button.text, style))
+
+
 def reject_oversized(markup, text, where):
 	"""edit_message() swallows every exception and only logs a warning, exactly
 	how this bug stayed invisible, so rejections are recorded here as well"""
@@ -279,6 +305,7 @@ def reject_oversized(markup, text, where):
 		refuse(f"Bad Request: message is too long ({len(text)} chars)")
 	if text is not None and unbalanced_tags(text):
 		refuse(f"Bad Request: can't parse entities in: {text[-80:]!r}")
+	record_styles(markup)
 	buttons = callbacks_of(markup)
 	if len(buttons) > BUTTONS_LIMIT:
 		refuse(f"Bad Request: too many inline keyboard buttons ({len(buttons)})")
@@ -303,6 +330,7 @@ def fake_send_message(chat_id, text, **kwargs):
 
 bot_module.bot.edit_message_text = fake_edit_message_text
 bot_module.bot.send_message = fake_send_message
+rich_fake.install(bot_module)
 bot_module.bot.delete_message = lambda *a, **k: True
 
 
@@ -561,7 +589,7 @@ other_paths = sorted(set(all_paths) - set(season_paths))
 
 
 def texts(screen):
-	return [b.text for row in screen[1].keyboard for b in row]
+	return [rich_fake.label(b) for row in screen[1].keyboard for b in row]
 
 
 CALLS.clear()
@@ -783,19 +811,29 @@ check("some screens really answer with a new message", sent_anything > 0, True)
 if strays:
 	fail(f"{len(strays)} answers left the topic, first ones:\n" + "\n".join(strays[:5]))
 
-# The prompts are the ones the user notices: they are a new message every time
+# A question takes the place of the screen it was asked from, with its button
+# to cancel. In a group a bot may only be given the answers to its messages, so
+# the reply is forced, which takes a new message, in the same topic
+GROUP_ID = -1001234567890
+CANCEL_CALL = bot_module.build_call("cancelInput")
 for call, command in ((bot_module.build_call("search"), "search"),
 					(bot_module.build_call("setDownLimit"), "setDownLimit"),
 					(bot_module.build_call("favDirAdd"), "favDirAdd"),
 					(bot_module.build_call("tplEdit", "movie"), "tplEdit")):
-	sends = press_in_thread(call, wait=True)
-	check(f"the {command} prompt is asked in the same topic", sends, [(CHAT_ID, THREAD)])
+	check(f"the {command} prompt is asked in the same message", (press_in_thread(call, wait=True), len(EDITS), callbacks_of(EDITS[-1][1])), ([], 1, [CANCEL_CALL]))
+	check(f"the {command} prompt offers no command", "/cancel" in EDITS[-1][0], False)
+	SENDS.clear()
+	bot_module.dispatch_callback(GROUP_ID, MESSAGE_ID, 1, call, thread_id=THREAD)
+	check(f"the {command} prompt is asked in the same topic of a group, forcing the reply",
+		(SENDS, callbacks_of(EDITS[-1][1]), EDITS[-1][1].force_reply), ([(GROUP_ID, THREAD)], [CANCEL_CALL], True))
+bot_module.pending_inputs.clear()
 
 # Outside a topic nothing must be tagged, and General (thread 1) is addressed
 # by omitting the thread, not by sending message_thread_id=1
 SENDS.clear()
-bot_module.dispatch_callback(CHAT_ID, MESSAGE_ID, 1, bot_module.build_call("search"))
-check("no topic means no message_thread_id", SENDS, [(CHAT_ID, None)])
+bot_module.dispatch_callback(GROUP_ID, MESSAGE_ID, 1, bot_module.build_call("search"))
+check("no topic means no message_thread_id", SENDS, [(GROUP_ID, None)])
+bot_module.pending_inputs.clear()
 SENDS.clear()
 bot_module.send_message(CHAT_ID, "x", thread_id=1)
 check("the General topic is addressed by omitting the thread", SENDS, [(CHAT_ID, None)])
@@ -1359,7 +1397,7 @@ def ratio_screen(**changes):
 
 
 def labelled(markup):
-	return {button.text: button.callback_data for row in markup.keyboard for button in row}
+	return {rich_fake.label(button): button.callback_data for row in markup.keyboard for button in row}
 
 
 ratio_button = next((c for c in detail_buttons() if c.startswith("ratioMenu|")), None)
@@ -1711,13 +1749,117 @@ check("and General is no topic", bot_module.message_thread(tg_message(thread=1, 
 bot_module.pending_inputs.clear()
 press(bot_module.build_call("search"))
 SENDS.clear()
+EDITS.clear()
 bot_module.handle_text(tg_message("Some.Movie", thread=MESSAGE_ID))
-check("the answer to a prompt in a group without topics is answered without a thread", SENDS[-1:], [(CHAT_ID, None)])
+check("the answer to a question is shown in its same message", (SENDS, EDITS[0][0], "Some.Movie" in EDITS[-1][0]), ([], "⏳", True))
+def message_gone(*a, **k):
+	raise rich_fake.refusal("Bad Request: message to edit not found")
+
+
+_edit_before, bot_module.bot.edit_message_text = bot_module.bot.edit_message_text, message_gone
+SENDS.clear()
+bot_module.dispatch_callback(CHAT_ID, MESSAGE_ID, 1, bot_module.build_call("search"))
+bot_module.bot.edit_message_text = _edit_before
+check("a question whose message is gone is asked in a new one", (SENDS, callbacks_of(EDITS[-1][1])), ([(CHAT_ID, None)], [CANCEL_CALL]))
 bot_module.pending_inputs.clear()
 bot_module.dispatch_callback(CHAT_ID, MESSAGE_ID, 1, bot_module.build_call("search"), thread_id=7)
-SENDS.clear()
 bot_module.handle_text(tg_message("Some.Movie", thread=7, topic=True))
-check("and in a forum topic it stays in that topic", SENDS[-1:], [(CHAT_ID, 7)])
+check("and in a forum topic it stays live in that topic", list(bot_module.live_views)[-1:], [(CHAT_ID, 7)])
+
+# Cancelling with the button: back to the screen the question took the place
+# of, whoever presses it, and a question a command asked just goes
+bot_module.dispatch_callback(GROUP_ID, MESSAGE_ID, 1, bot_module.build_call("ratioMenu", bot_module.new_nav_context(TORRENT_ID, config.FILTER_ALL, 0)))
+ratio_ask = next(c for c in callbacks_of(EDITS[-1][1]) if c.startswith("ratioAsk"))
+bot_module.dispatch_callback(GROUP_ID, MESSAGE_ID, 1, ratio_ask)
+bot_module.dispatch_callback(GROUP_ID, MESSAGE_ID, 2, CANCEL_CALL)
+check("another admin can cancel a question, and the screen comes back", (bot_module.pending_inputs, len(callbacks_of(EDITS[-1][1])) > 1), ({}, True))
+GONE = []
+bot_module.bot.delete_message = lambda chat_id, message_id: GONE.append(message_id)
+bot_module.ask_for_input(CHAT_ID, 1, "search", "x")
+EDITS.clear()
+bot_module.dispatch_callback(CHAT_ID, MESSAGE_ID, 1, CANCEL_CALL)
+check("cancelling what a command asked takes the question away", (GONE, EDITS, bot_module.pending_inputs), ([MESSAGE_ID], [], {}))
+bot_module._closed_questions.clear()
+bot_module.dispatch_callback(CHAT_ID, MESSAGE_ID, 1, CANCEL_CALL)
+check("a cancel button from before a restart leads to the dashboard", len(EDITS), 1)
+# What the review of the questions in the same message found
+def callback(data, message_id=MESSAGE_ID, user_id=1):
+	message = types.SimpleNamespace(message_id=message_id, chat=types.SimpleNamespace(id=CHAT_ID, type="private"),
+									message_thread_id=None, is_topic_message=False, html_text=None, json={})
+	return types.SimpleNamespace(id="1", data=data, message=message, from_user=types.SimpleNamespace(id=user_id))
+
+
+TOLD = []
+_answer_before, bot_module.bot.answer_callback_query = bot_module.bot.answer_callback_query, lambda _id, text=None, **k: TOLD.append(text)
+folder_question = bot_module.new_pending_torrent("Some.Movie.2024", magnet="magnet:?xt=urn:btih:abc")
+bot_module.handle_callback(callback(bot_module.build_call("addNewDir", folder_question)))
+EDITS.clear()
+TOLD.clear()
+for _ in range(2):
+	bot_module.handle_callback(callback(CANCEL_CALL))
+check("a second tap on cancel leaves the screen that came back", (len(EDITS), bot_module.build_call("addNewDir", folder_question) in callbacks_of(EDITS[-1][1])), (1, True))
+check("and tells it once", TOLD, [get_text("INPUT_CANCELLED"), None])
+bot_module.bot.answer_callback_query = _answer_before
+
+# A screen that took long to build does not cover a question asked meanwhile
+bot_module.dispatch_callback(CHAT_ID, MESSAGE_ID, 1, bot_module.build_call("search"))
+EDITS.clear()
+bot_module.live_messages.clear()
+bot_module.render_list(CHAT_ID, MESSAGE_ID, config.FILTER_ALL, 0)
+check("a late screen is not painted over a question, nor becomes live", (EDITS, bot_module.live_messages), ([], {}))
+
+# The answer is taken at once: nothing to cancel while the manager works
+EDITS.clear()
+bot_module.handle_text(tg_message("Some.Movie", chat_type="private"))
+check("the question goes before its answer is worked on", (EDITS[0], len(EDITS)), (("⏳", None), 2))
+
+# A late answer brings back the screen, where the button to ask again is
+bot_module.dispatch_callback(CHAT_ID, MESSAGE_ID, 1, bot_module.build_call("favDirAdd"))
+bot_module.pending_inputs[(CHAT_ID, 1)]["ts"] -= bot_module.INPUT_TTL + 1
+EDITS.clear()
+bot_module.handle_text(tg_message("/late", chat_type="private"))
+check("a late answer brings back the screen it was asked from", ("favDirAdd" in callbacks_of(EDITS[0][1]), EDITS[-1][0]),
+	(True, get_text("INPUT_EXPIRED", bot_module.INPUT_TTL // 60)))
+
+# An edit Telegram asks to wait for is tried again, and one that fails for good
+# is told in a new message instead of being taken as shown
+_edit_before, _sleep_before = bot_module.bot.edit_message_text, bot_module.time.sleep
+SLEPT = []
+bot_module.time.sleep = SLEPT.append
+failures = []
+
+
+def flooded(*a, **k):
+	if failures:
+		raise failures.pop()
+	return _edit_before(*a, **k)
+
+
+too_many = rich_fake.refusal("Too Many Requests: retry after 3", 429)
+too_many.result_json["parameters"] = {"retry_after": 3}
+bot_module.bot.edit_message_text = flooded
+failures[:] = [too_many]
+SENDS.clear()
+check("an edit is tried again after what Telegram asks to wait", (bot_module.show_screen(CHAT_ID, MESSAGE_ID, "x", bot_module.close_markup()), SLEPT, SENDS), (MESSAGE_ID, [3], []))
+failures[:] = [too_many] * 3
+bot_module.show_screen(CHAT_ID, MESSAGE_ID, "x", bot_module.close_markup())
+check("and sent as a new message when it never goes through", len(SENDS), 1)
+SENDS.clear()
+SLEPT.clear()
+failures[:] = [too_many]
+bot_module.edit_message(CHAT_ID, MESSAGE_ID, "x", bot_module.close_markup(), retry=False)
+check("a screen that repaints itself does not wait", SLEPT, [])
+bot_module.bot.edit_message_text, bot_module.time.sleep = _edit_before, _sleep_before
+
+# The same button tapped twice: the second tap does not delete the message
+GONE.clear()
+bot_module.dispatch_callback(CHAT_ID, MESSAGE_ID, 1, bot_module.build_call("search"))
+bot_module.drop_pending_input(CHAT_ID, 1, pressed_message_id=MESSAGE_ID)
+check("a button on the message of the question does not delete it", (GONE, bot_module.pending_inputs), ([], {}))
+bot_module.dispatch_callback(CHAT_ID, MESSAGE_ID, 1, bot_module.build_call("search"))
+bot_module.drop_pending_input(CHAT_ID, 1, pressed_message_id=MESSAGE_ID + 1)
+check("one on another message does", GONE, [MESSAGE_ID])
+bot_module.bot.delete_message = lambda *a, **k: True
 bot_module.live_views.clear()
 bot_module.live_messages.clear()
 bot_module.pending_inputs.clear()
@@ -1998,7 +2140,7 @@ verify_screen = press(bot_module.build_call("mass", "verify", config.FILTER_ALL)
 check("verifying all asks first, saying it can take long", verify_screen[0], get_text("MASS_CONFIRM_VERIFY", len(TORRENT_IDS)))
 bot_module.client.get_torrents = lambda status=None, query=None: [fake_torrent(t) for t in TORRENT_IDS[1:]]
 CALLS.clear()
-verified = press(labelled(verify_screen[1])[get_text("BUTTON_CONFIRM")])
+verified = press(labelled(verify_screen[1])["✅ " + get_text("BUTTON_CONFIRM")])
 check("and rechecks the torrents counted still there, in one call", (CALLS, verified[0]),
 	([("verify_torrents", list(TORRENT_IDS[1:]))], get_text("MASS_DONE_VERIFY", len(TORRENT_IDS) - 1)))
 bot_module.client.get_torrents = _real_get_torrents
@@ -2021,7 +2163,7 @@ reannounce_screen = press(bot_module.build_call("mass", "reannounce", config.FIL
 check("reannouncing all counts the ones that announce and says the rest stay out", reannounce_screen[0],
 	get_text("MASS_CONFIRM_REANNOUNCE", 3) + "\n" + get_text("MASS_REANNOUNCE_SKIPPED", 2))
 CALLS.clear()
-reannounced = press(labelled(reannounce_screen[1])[get_text("BUTTON_CONFIRM")])
+reannounced = press(labelled(reannounce_screen[1])["✅ " + get_text("BUTTON_CONFIRM")])
 check("and asks the manager for those only, in one call", (CALLS, reannounced[0]),
 	([("reannounce_torrents", list(TORRENT_IDS[:3]))], get_text("MASS_DONE_REANNOUNCE", 3)))
 bot_module.client.get_torrents = lambda status=None, query=None: _mixed[:3]
@@ -2531,23 +2673,22 @@ bot_module.threading.Timer = FakeTimer
 
 
 renamed, text = typed_torrent_rename("/cancel@OwnBot")
-# Cancelled is told in a message with no buttons, and the screen the question
-# took the place of comes back by itself
+# Cancelled, the screen the question took the place of comes back in its message
 def cancelled(result):
 	renamed, last = result
-	notice = [markup for text, markup in TYPED_AFTER if text == bot_module.get_text("INPUT_CANCELLED")]
-	return renamed, notice, "Some.Movie.2024.1080p" in last
+	return renamed, len(TYPED_AFTER), "Some.Movie.2024.1080p" in last
 
 
-check("'/cancel@Bot' cancels a typed rename", cancelled((renamed, text)), ([], [None], True))
-# The prompt offers /cancel to tap: it cancels like the words always did
+check("'/cancel@Bot' cancels a typed rename", cancelled((renamed, text)), ([], 1, True))
+# The question has a button for it, and the words that always did it still cancel
 for answer in ("/cancel", "/CANCEL", "/cancel@OwnBot", "cancelar", "cancel"):
-	check(f"{answer!r} cancels a question", cancelled(typed_torrent_rename(answer)), ([], [None], True))
+	check(f"{answer!r} cancels a question", cancelled(typed_torrent_rename(answer)), ([], 1, True))
 TIMERS.clear()
-typed_torrent_rename("cancelar")
+bot_module.ask_for_input(CHAT_ID, 1, "search", "x")
+bot_module.handle_text(tg_message("cancelar", chat_type="private"))
+check("what a command asked leaves only a notice", EDITS[-1], (bot_module.get_text("INPUT_CANCELLED"), None))
 check("the cancelled notice is deleted by itself after a while", [(seconds, function.__name__) for seconds, function in TIMERS],
 	[(bot_module.NOTICE_SECONDS, "delete_message")])
-check("the question offers /cancel to tap", "/cancel" in bot_module.get_text("INPUT_CANCEL_HINT"), True)
 renamed, text = typed_torrent_rename("Some/Name")
 check("a typed torrent name with a slash is refused", (renamed, "/" in text and "<code>" in text), ([], True))
 bot_module.pending_inputs.clear()
@@ -2705,7 +2846,7 @@ for label, profile in PROFILES.items():
 	offered = bot_module.get_action_context(picks[0].split("|")[1], "p")["candidates"]
 	check(f"{where} never the torrent itself", TORRENT_ID in offered, False)
 	confirm = press(picks[0])
-	check(f"{where} picking one asks before deleting", [command_of(c) for c in buttons_of(confirm)], ["rpOk", "info"])
+	check(f"{where} picking one asks before deleting", [command_of(c) for c in buttons_of(confirm)], ["rpOk", "info", "cerrar"])
 	check(f"{where} for now, with no minimum", get_text("REPLACE_PICK_WHEN_NOW") in confirm[0], True)
 	CALLS.clear()
 	done = press(buttons_of(confirm)[0])
@@ -2823,6 +2964,73 @@ bot_module.pending_inputs.clear()
 forget_replacements()
 bot_settings.set("replace_min_seed_days", 0)
 fake_torrent = _same_folder_torrent
+
+# With a favorite saved, the button that takes it away
+bot_settings.set("favorite_dirs", ["/downloads/movies"])
+check("the favorite folders are painted with one saved", "favDirDel" in [command_of(c) for c in buttons_of(press(bot_module.build_call("favDirsMenu")))], True)
+bot_settings.set("favorite_dirs", [])
+
+# A folder typed for a torrent that is a new version of another: the question
+# of its add message comes with its buttons
+bot_module._closed_add_questions.clear()
+offered = bot_module.InlineKeyboardMarkup()
+offered.row(bot_module.InlineKeyboardButton("x", callback_data=bot_module.build_call("addRepNo", TORRENT_ID)))
+_add_before, bot_module.add_or_queue = bot_module.add_or_queue, lambda *a, **k: ("added", offered, None)
+waiting = bot_module.new_pending_torrent("Some.Movie.2024", magnet="magnet:?xt=urn:btih:abc")
+bot_module.dispatch_callback(CHAT_ID, MESSAGE_ID, 1, bot_module.build_call("addNewDir", waiting))
+bot_module.handle_text(tg_message("/downloads/x", chat_type="private"))
+bot_module.add_or_queue = _add_before
+check("a typed folder keeps the buttons of the add message", callbacks_of(EDITS[-1][1]), [bot_module.build_call("addRepNo", TORRENT_ID)])
+bot_module.pending_replaces.take_question(TORRENT_ID)
+
+# Every screen carries its buttons inside, and falls back to the plain one,
+# with the same text and the same keyboard, when Telegram refuses it
+rich_fake.PAINTED[0] = 0
+rich_screen = press(bot_module.build_call("info", TORRENT_ID, config.FILTER_ALL, 0))
+check("a screen is painted as a rich message", rich_fake.PAINTED[0] >= 1, True)
+rich_fake.REFUSE[0], rich_fake.PAINTED[0] = rich_fake.refusal("Bad Request: rich messages are not for this chat"), 0
+plain_screen = press(bot_module.build_call("info", TORRENT_ID, config.FILTER_ALL, 0))
+SENDS.clear()
+bot_module.send_message(CHAT_ID, "x", reply_markup=bot_module.close_markup())
+check("refused, it is painted plain, and sent plain only once", (rich_fake.PAINTED[0], len(SENDS)), (0, 1))
+check("with the same text and buttons", (plain_screen[0], callbacks_of(plain_screen[1])), (rich_screen[0], callbacks_of(rich_screen[1])))
+rich_fake.REFUSE[0] = rich_fake.refusal("Bad Request: message to edit not found")
+EDITS.clear()
+check("a message that is gone is not tried plain too", (bot_module.edit_message(CHAT_ID, MESSAGE_ID, "x", bot_module.close_markup()), EDITS), (None, []))
+rich_fake.REFUSE[0] = None
+quoted = bot_module.InlineKeyboardMarkup()
+quoted.row(bot_module.InlineKeyboardButton('<a> & "b"', callback_data='x|"&<'))
+check("what a button says cannot break the message", rich_fake.read(bot_module.rich_message("a\nb\n\nc", quoted).html),
+	("a\nb\n\nc", [[('<a> & "b"', 'x|"&<', None)]]))
+
+# The text of a rich message is read back from Telegram, for the buttons that update it
+def rich_received(*blocks):
+	return type("Received", (), {"json": {"rich_message": {"blocks": list(blocks)}}, "html_text": None})()
+
+
+check("a rich message is read back as the HTML it was", bot_module.message_text_html(rich_received(
+	{"type": "paragraph", "text": ["🧲 ", {"type": "bold", "text": "A & <B>"}, "\n📂 ", {"type": "code", "text": "/x"}]},
+	{"type": "paragraph", "text": [{"type": "url", "text": "aquí", "url": "https://e.org/?a&b"}, " ", {"type": "mention", "text": "@x"}]},
+	{"type": "buttons", "buttons": [{"text": "Mover", "callback_data": "move"}]})),
+	'🧲 <b>A &amp; &lt;B&gt;</b>\n📂 <code>/x</code>\n\n<a href="https://e.org/?a&amp;b">aquí</a> @x')
+bot_module.bot.delete_message = refuse_delete
+EDITS.clear()
+bot_module.dispatch_callback(CHAT_ID, MESSAGE_ID, 1, bot_module.build_call("cerrar"), message_html="<b>x</b>")
+check("closing a rich message too old to delete leaves only its text", EDITS, [("<b>x</b>", None)])
+bot_module.bot.delete_message = lambda *a, **k: True
+
+check("a row that fits stays as it is", [len(row) for row in bot_module.fit_row(bot_module.back_close_markup().keyboard[0])], [2])
+check("every rich message was one Telegram takes, with the same text and buttons and none cut", rich_fake.PROBLEMS[:5], [])
+
+# Every screen painted above, whichever test did it
+check("no button has a color that is not its own", WRONG_STYLES, set())
+check("every button that deletes was seen in red", STYLED_COMMANDS["danger"],
+	{"delete", "mass", "confirmDelete", "confirmMass", "tlDel", "favDirDel"})
+check("every button that confirms was seen in green", STYLED_COMMANDS["success"] >= {"confirmMass", "filesAllOk", "rpOk"}, True)  # replaceOk: test_monitor.py
+check("and so were the options and switches", {"sortSet", "toggleSetting", "speedSet", "replaceMinSet"} - STYLED_COMMANDS["success"], set())
+check("which have no color when they are not chosen", {"sortSet", "toggleSetting", "toggleAltSpeed", "speedSet", "replaceMinSet"} - STYLED_COMMANDS[None], set())
+check("the rest have no color", {"list", "info", "files", "settings", "pause", "rename", "move", "search"} & (STYLED_COMMANDS["success"] | STYLED_COMMANDS["danger"]) - {"settings"}, set())
+check("what the bot suggests was seen in blue", {"rename", "renameAuto", "fileAuto", "folderAuto", "filesAll"} - STYLED_COMMANDS["primary"], set())
 
 if FAILED:
 	print(f"{len(FAILED)} FAILED:\n")

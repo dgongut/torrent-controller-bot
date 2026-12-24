@@ -3,7 +3,7 @@ ARG BASE_IMAGE=alpine:3.25.1
 FROM ${BASE_IMAGE}
 ARG BASE_IMAGE
 
-ARG VERSION=1.18.0
+ARG VERSION=1.19.0
 
 # Standard OCI labels. The version comes from the same VERSION that picks the
 # source tag below, so it cannot say one thing and contain another; it is

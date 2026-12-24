@@ -18,7 +18,7 @@ from urllib3.exceptions import MaxRetryError, NewConnectionError
 from logger import debug, error, warning
 
 
-def _retry_after(e):
+def retry_after(e):
 	"""Seconds Telegram asks to wait when it rejected the request for flooding
 	(429), or None for any other failure"""
 	if isinstance(e, ApiTelegramException) and e.error_code == 429:
@@ -34,7 +34,7 @@ def describe_error(e):
 	return re.sub(r"/bot[^/\s]+/", "/bot<token>/", str(e))
 
 
-def _not_delivered(e):
+def not_delivered(e):
 	"""True when the request certainly never reached Telegram: the connection
 	could not be established. A read timeout or a connection dropped mid-request
 	may come after Telegram already sent the message"""
@@ -89,16 +89,16 @@ class MessageQueue:
 					result = func(*args, **kwargs)
 					break
 				except Exception as e:
-					retry_after = _retry_after(e)
+					wait_asked = retry_after(e)
 					last_attempt = attempt == self.max_retries - 1
-					if retry_after is not None and not last_attempt:
-						warning(f"Rate limit detected. Waiting {retry_after}s before retrying...")
-						time.sleep(retry_after)
-					elif _not_delivered(e) and not last_attempt:
+					if wait_asked is not None and not last_attempt:
+						warning(f"Rate limit detected. Waiting {wait_asked}s before retrying...")
+						time.sleep(wait_asked)
+					elif not_delivered(e) and not last_attempt:
 						wait_time = 1 * (attempt + 1)
 						debug(f"Error sending message (attempt {attempt + 1}/{self.max_retries}): {describe_error(e)}. Retrying in {wait_time}s...")
 						time.sleep(wait_time)
-					elif retry_after is not None or _not_delivered(e):
+					elif wait_asked is not None or not_delivered(e):
 						error(f"Final error sending message after {self.max_retries} attempts: {describe_error(e)}")
 						break
 					elif isinstance(e, ApiTelegramException):

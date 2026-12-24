@@ -31,6 +31,7 @@ os.environ.setdefault("LOCALE_PATH", os.path.join(REPO, "locale"))
 import config
 config.CONFIG_PATH = tempfile.mkdtemp()  # Never touch the real /config
 
+import rich_fake
 import torrent_clients
 from torrent_clients import TorrentClientError, TorrentStatus
 from torrent_clients.base import TorrentInfo
@@ -216,6 +217,7 @@ bot.warning = lambda message: WARNINGS.append(message)
 EDITS = []
 bot.bot.edit_message_text = lambda text, chat_id, message_id, **kw: EDITS.append((text, kw.get("reply_markup"))) or True
 bot.bot.send_message = lambda chat_id, text, **kw: EDITS.append((text, kw.get("reply_markup")))
+rich_fake.install(bot)
 DEFERRED = []  # Deferred renames started: (torrent_id, original_name, chat_id, thread_id)
 _real_deferred = bot.deferred_auto_rename
 
@@ -325,6 +327,7 @@ def fresh(**settings):
 	bot.deferred_auto_rename = _record_deferred
 	# No scheduled replacement left from another story, nor a minimum to wait for
 	bot_settings.set("replace_enabled", True)
+	bot_settings.set("replace_suggest", True)
 	bot_settings.set("replace_min_seed_days", 0)
 	for new_id in bot.pending_replaces.entries():
 		bot.pending_replaces.cancel(new_id)
@@ -1971,6 +1974,7 @@ check("the confirmation names what is deleted", bot.html.escape(old.name) in tex
 check("and where each one is and how big, to compare them", (bot.size_and_dir(old) in text, bot.size_and_dir(new) in text), (True, True))
 check("and the name the new one takes", bot.html.escape(MOVIE_RENAMED) in text and bot.html.escape(new.name) in text, True)
 check("it confirms or goes back", [buttons(markup)[0][:len("replaceOk|r")], buttons(markup)[1]], ["replaceOk|r", f"replaceNo|{new.id}"])
+check("in green only the one that confirms", [b.style for row in markup.keyboard for b in row], ["success", None, None])
 ok_call = buttons(markup)[0]
 check("the confirmation buttons fit in callback_data", all(len(b.encode()) <= bot.MAX_CALLBACK_DATA_BYTES for b in buttons(markup)), True)
 check("asking deletes nothing", removals(), [])
@@ -2373,7 +2377,7 @@ text, markup = press_call(pick)
 check("picking one asks first, telling what is deleted and when",
 	(bot.html.escape(old.name) in text, old.download_dir in text, bot.get_text("REPLACE_PICK_WHEN_NOW") in text), (True, True, True))
 check("and that the new one keeps its name", bot.get_text("REPLACE_PICK_KEEPS", bot.html.escape(new.name)) in text, True)
-check("it confirms or goes back to the torrent", [b.split("|")[0] for b in buttons(markup)], ["rpOk", "info"])
+check("it confirms or goes back to the torrent", [b.split("|")[0] for b in buttons(markup)], ["rpOk", "info", "cerrar"])
 check("asking deletes nothing", removals(), [])
 text, markup = press_call(buttons(markup)[0])
 check("confirming deletes the one picked, with its data", removals(), [("remove_torrents", [old.id], True)])
@@ -3090,7 +3094,7 @@ def calls_of(markup):
 
 def replace_screen():
 	text, markup = bot.build_settings("replace")
-	return text, [(b.text, b.callback_data) for row in markup.keyboard for b in row], [len(row) for row in markup.keyboard]
+	return text, [(rich_fake.label(b), b.callback_data) for row in markup.keyboard for b in row], [len(row) for row in markup.keyboard]
 
 
 def marked(screen_buttons):
@@ -3100,7 +3104,7 @@ def marked(screen_buttons):
 fresh(auto_rename=True)
 check("a fresh install replaces without waiting", (bot.replace_min_days(), marked(replace_screen()[1])), (0, ["replaceMinSet|0"]))
 text, shown, rows = replace_screen()
-check("the switch of it all first, then asking or not, then the days side by side between no minimum and the one to type", rows[:5], [1, 1, 1, 3, 1])
+check("the switch of it all first, then suggesting, then asking or not, then the days side by side between no minimum and the one to type", rows[:6], [1, 1, 1, 1, 3, 1])
 check("the switch is on in a fresh install", (bot.replace_enabled(), shown[0][1], shown[0][0].startswith("✅")), (True, "toggleSetting|replace_enabled", True))
 check("named as days", [label for label, call in shown if call.startswith("replaceMinSet|") and call != "replaceMinSet|0"],
 	[bot.days_text(days) for days in bot.REPLACE_MIN_PRESETS])
@@ -3181,7 +3185,7 @@ text, markup = bot.build_settings("scheduled")
 check("and the list, which still lets it be called off", (bot.get_text("SETTINGS_SCHEDULED_HELP_OFF") in text, f"· {paused}" in text, calls_of(markup)[0].split("|")[0]), (True, True, "rpDrop"))
 text, shown, rows = replace_screen()
 check("off, the screen has the switch and the way to what is on hold, and nothing else to set",
-	([call.split("|")[0] if call.startswith("toggle") else call for _, call in shown], shown[0][0].startswith("❌")),
+	([call.split("|")[0] if call.startswith("toggle") else call for _, call in shown], not shown[0][0].startswith("✅")),
 	(["toggleSetting", bot.settings_call("scheduled"), bot.settings_call(), "cerrar"], True))
 check("and says what being off means, and that one is waiting", (bot.get_text("SETTINGS_REPLACE_OFF") in text, bot.get_text("SETTINGS_REPLACE_OFF_PENDING", 1) in text), (True, True))
 check("the main screen tells it is off, and still counts what waits",
@@ -4009,6 +4013,276 @@ check("whatever words the error has", startup_key(LoginRefusedError("Cannot conn
 
 bot.client = _real_client
 bot.auto_mover_tick = _real_mover_tick
+
+# ---------------------------------------------------------------------------
+# REPLACING ASKED IN THE ADD MESSAGE
+# ---------------------------------------------------------------------------
+
+def added(torrent, **context):
+	"""The add message of a torrent, and its buttons by command"""
+	text, markup = bot.added_message(CLIENT.get_torrent(torrent.id), **context)
+	return text, markup, {b.callback_data.split("|")[0]: b for row in (markup.keyboard if markup else []) for b in row}
+
+
+def answer(call, text, markup):
+	if call.split("|")[0] in bot.ADD_REPLACE_COMMANDS:
+		bot.edit_message(1, 100, text, markup)  # In the chat, as it is when it is pressed
+	EDITS.clear()
+	bot.dispatch_callback(1, 100, 1, call, message_html=text, message_markup=markup)
+	return EDITS[-1]
+
+
+def asks(text):
+	return bot.get_text("ADD_REPLACE_OFFER").split("$")[0].strip() in text
+
+
+fresh(auto_rename=True)
+old, new = old_copy(), CLIENT.put(movie())
+text, markup, by = added(new)
+check("adding a new copy of something asks whether to replace it", (asks(text), sorted(by)), (True, ["addRep", "addRepNo"]))
+check("naming what would be deleted, where it is and when", bot.replace_items([old]) in text and bot.get_text("REPLACE_WHEN_DOWNLOADED") in text, True)
+check("in blue, as what the bot works out by itself", (by["addRep"].style, by["addRepNo"].style), ("primary", None))
+check("without saying as well that it will be asked later", bot.get_text("REPLACE_HINT_ASK", bot.html.escape(MOVIE_RENAMED)) in text, False)
+check("the buttons fit", all(len(b.callback_data.encode()) <= bot.MAX_CALLBACK_DATA_BYTES for b in by.values()), True)
+check("asking deletes and schedules nothing", (removals(), bot.pending_replaces.entries()), ([], {}))
+told, left = answer(by["addRep"].callback_data, text, markup)
+check("saying yes schedules it and deletes nothing yet", (removals(), bot.pending_replaces.get(new.id)["old"], left), ([], [old.id], None))
+check("told in the place of the question, under what the message said", (asks(told), told.startswith(text.split("\n\n")[0]), bot.get_text("REPLACE_WHEN_DOWNLOADED") in told), (False, True, True))
+finish(new, poll(None))
+check("and it is done when the download finishes, told once", (removals(), CLIENT.torrents[new.id].name, len(texts())), ([("remove_torrents", [old.id], True)], MOVIE_RENAMED, 1))
+
+fresh(auto_rename=True)
+old, new = old_copy(), CLIENT.put(movie())
+text, markup, by = added(new)
+told, left = answer(by["addRepNo"].callback_data, text, markup)
+check("saying no keeps both and says it is not asked again", (told.endswith(bot.get_text("ADD_REPLACE_KEPT")), asks(told), left), (True, False, None))
+bot.pending_replaces.reset_for_tests()  # As after a restart: read back from the file
+finish(new, poll(None))
+check("nor is it on completion", (texts(), MARKUPS, removals()), ([completed_text(new.name)], [None], []))
+check("a torrent added again is asked about again", bot.pending_replaces.is_declined("x", 100), False)
+bot.pending_replaces.decline("x", 100)
+check("the same add is not", (bot.pending_replaces.is_declined("x", 102), bot.pending_replaces.is_declined("x", 5000)), (True, False))
+
+fresh(auto_rename=True)
+old, new = old_copy(), CLIENT.put(movie())
+text, markup, by = added(new)
+finish(new, poll(None))
+check("with no answer it is asked on completion", button_calls(MARKUPS[-1]), [f"replace|{new.id}", f"replaceSkip|{new.id}"])
+told, left = answer(by["addRep"].callback_data, text, markup)
+check("the first question decides nothing any more", (removals(), bot.pending_replaces.entries(), asks(told), left), ([], {}, False, None))
+
+# Answered between finishing and the poll that tells it: done and told by that poll, with no second question
+fresh(auto_rename=True)
+old, new = old_copy(), CLIENT.put(movie())
+states = poll(None)
+text, markup, by = added(new)
+new.progress = 100.0
+new.files = [(p, size, True) for p, size, _ in new.files]
+told, left = answer(by["addRep"].callback_data, text, markup)
+poll(states)
+check("a yes just after it finished is done by the next poll, which asks nothing", (left, removals(), len(texts()), MARKUPS), (None, [("remove_torrents", [old.id], True)], 1, [None]))
+
+# With no completion notice the question stays: answered days later, it is confirmed before deleting
+fresh(auto_rename=True, notify_completed=False)
+old, new = old_copy(), CLIENT.put(movie())
+text, markup, by = added(new)
+finish(new, poll(None))
+told, left = answer(by["addRep"].callback_data, text, markup)
+check("one answered long after it finished is confirmed before deleting", (removals(), button_calls(left)[0][:10]), ([], "replaceOk|"))
+
+fresh(auto_rename=True)
+old, new = old_copy(), CLIENT.put(movie())
+text, markup, by = added(new)
+bot.action_contexts.clear()
+told, left = answer(by["addRep"].callback_data, text, markup)
+check("an expired question is asked again with what there is now", (asks(told), told.count(old.name), bot.pending_replaces.entries()), (True, 1, {}))
+CLIENT.torrents.pop(old.id)
+told, left = answer(button_calls(left)[0], told, left)
+check("and one whose old torrent has gone says so", told.endswith(bot.get_text("REPLACE_NOTHING")), True)
+
+for label, settings, build in (("done on its own when it finishes", {"auto_replace": True}, movie),
+							("a magnet with no files yet", {}, lambda: magnet(MOVIE_NAME))):
+	fresh(auto_rename=True, **settings)
+	old_copy()
+	new = CLIENT.put(build())
+	check(f"{label} is not asked about when added", added(new)[2], {})
+fresh(auto_rename=True)
+bot_settings.set("replace_enabled", False)
+old_copy()
+check("nor is anything with the replacement off", added(CLIENT.put(movie()))[2], {})
+fresh(auto_rename=True)
+check("nor what is not a copy of anything", added(CLIENT.put(movie()))[2], {})
+
+# Files left out after saying yes: what is there is no whole copy any more
+fresh(auto_rename=True)
+old, new = old_copy(), CLIENT.put(movie())
+text, markup, by = added(new)
+answer(by["addRep"].callback_data, text, markup)
+new.file_priorities = {new.files[0][0]: bot.FILE_SKIP}
+finish(new, poll(None))
+check("leaving files out calls the replacement off, and nothing is deleted",
+	(removals(), bot.pending_replaces.entries(), bot.get_text("REPLACE_CANCELLED_PARTIAL", bot.names_text([old.name])) in "".join(texts())), ([], {}, True))
+
+# Called off from the torrent screen before it finishes: that was the answer
+fresh(auto_rename=True)
+old, new = old_copy(), CLIENT.put(movie())
+text, markup, by = added(new)
+answer(by["addRep"].callback_data, text, markup)
+bot.cancel_pending_of(new.id)
+finish(new, poll(None))
+check("a replacement called off is not asked about again", (texts(), removals()), ([completed_text(new.name)], []))
+
+# What the review before 1.19.0 found
+def tap(call, text, markup, message_id=100):
+	EDITS.clear()
+	bot.dispatch_callback(1, message_id, 1, call, message_html=text, message_markup=markup)
+	return EDITS[-1]
+
+
+def painted(**settings):
+	fresh(auto_rename=True, **settings)
+	olds, torrent = old_copy(), CLIENT.put(movie())
+	message, keyboard, by_command = added(torrent)
+	bot.edit_message(1, 100, message, keyboard)
+	return olds, torrent, message, keyboard, by_command
+
+
+old, new, text, markup, by = painted()
+yes = tap(by["addRep"].callback_data, text, markup)
+check("a second tap leaves the answer told, and what it did", (tap(by["addRep"].callback_data, text, markup)[0], len(bot.pending_replaces.entries())), (yes[0], 1))
+late = tap(by["addRepNo"].callback_data, text, markup)
+check("a stale no on a message already answered does not lie: it tells it is scheduled", (late[0], len(bot.pending_replaces.entries())), (yes[0], 1))
+bot.edit_message(1, 100, text, markup)
+check("a late paint of an answered message shows the answer, not the question", EDITS[-1], (yes[0], None))
+press("replaceSkip", new.id)
+check("keeping both in a notice calls off what was scheduled", bot.pending_replaces.entries(), {})
+finish(new, poll(None))
+check("and nothing is deleted", removals(), [])
+
+old, new, text, markup, by = painted()
+check("a button of another message about the same torrent decides nothing", (asks(tap(by["addRep"].callback_data, text, markup, message_id=77)[0]), bot.pending_replaces.entries()), (False, {}))
+
+for where, call_off in (("the list of the settings", lambda: press("rpDrop", bot.new_action_context("s", ids=[str(new.id)]), 0)),
+						("the screen of the old one", lambda: bot.cancel_pending_of(old.id))):
+	old, new, text, markup, by = painted()
+	tap(by["addRep"].callback_data, text, markup)
+	bot_settings.set("auto_replace", True)
+	call_off()
+	finish(new, poll(None))
+	check(f"called off from {where}, not even the automatic one deletes it", (removals(), bot.pending_replaces.entries()), ([], {}))
+
+# Removed and added again: the answer given since stays
+fresh(auto_rename=True)
+old, new = old_copy(), CLIENT.put(movie())
+new.added_date = 1000000
+states = poll(None)
+new.added_date = 1000500
+text, markup, by = added(new)
+bot.edit_message(1, 100, text, markup)
+tap(by["addRep"].callback_data, text, markup)
+states = poll(states)
+check("a yes given right after adding it again is kept", list(bot.pending_replaces.entries()), [str(new.id)])
+new.added_date = 1002000
+poll(states)
+check("one from before adding it again is not", bot.pending_replaces.entries(), {})
+
+# Accepted when it was a whole copy: picking another by hand does not lift that
+fresh(auto_rename=True)
+old, other, new = old_copy(), CLIENT.put(movie(name="Other.Film.1999.mkv", progress=100.0)), CLIENT.put(movie())
+bot.schedule_replace(new, [old])
+new.file_priorities = {new.files[0][0]: bot.FILE_SKIP}
+check("a second scheduling keeps the protection of the first", bot.schedule_replace(new, [other])["whole"], True)
+
+# The suggestions have a switch of their own: off, nothing is offered, and the
+# automatic replacement and the one by hand go on
+fresh(auto_rename=True)
+press("toggleSetting", "replace_suggest")
+check("the switch is on the screen of the replacement, and says what is done now",
+	(bot.replace_suggest_enabled(), "toggleSetting|replace_suggest" in calls_of(EDITS[-1][1]), bot.get_text("REPLACE_MODE_NO_SUGGEST") in EDITS[-1][0]), (False, True, True))
+old, new = old_copy(), CLIENT.put(movie())
+text, markup, by = added(new)
+check("off, adding a torrent offers nothing nor says it will", (by, asks(text), bot.get_text("REPLACE_HINT_ASK", bot.html.escape(MOVIE_RENAMED)) in text), ({}, False, False))
+finish(new, poll(None))
+check("nor does the completion", (texts(), MARKUPS), ([completed_text(new.name)], [None]))
+check("by hand it is still there", "rpAsk" in [c.split("|")[0] for c in calls_of(bot.build_detail(new.id, "al", 0)[1])], True)
+fresh(auto_rename=True, auto_replace=True)
+bot_settings.set("replace_suggest", False)
+old, new = old_copy(), CLIENT.put(movie())
+finish(new, poll(None))
+check("and the automatic one too", removals(), [("remove_torrents", [old.id], True)])
+
+# Only one place to answer at a time: asked again on completion, the add
+# message loses its question. Its buttons could say the opposite of the notice's
+def shown_question(**settings):
+	"""An add message with its question, as it is painted in the chat"""
+	fresh(auto_rename=True, **settings)
+	olds, torrent = old_copy(), CLIENT.put(movie())
+	message, keyboard, by_command = added(torrent)
+	bot.edit_message(1, 100, message, keyboard)
+	EDITS.clear()
+	return olds, torrent, message, keyboard, by_command
+
+
+old, new, text, markup, by = shown_question()
+bot.pending_replaces.reset_for_tests()  # The bot restarted meanwhile
+finish(new, poll(None))
+check("asked again on completion, the add message loses its question and its buttons",
+	(len(EDITS), asks(EDITS[0][0]), EDITS[0][0] == text.split("\n\n")[0], EDITS[0][1]), (1, False, True, None))
+check("and the notice is the only one that asks", [button_calls(m) for m in MARKUPS], [[f"replace|{new.id}", f"replaceSkip|{new.id}"]])
+bot.edit_message(1, 100, text, markup)
+check("a late paint of that message does not bring it back", (asks(EDITS[-1][0]), EDITS[-1][1]), (False, None))
+
+for command in ("addRep", "addRepNo"):
+	old, new, text, markup, by = shown_question()
+	answer(by[command].callback_data, text, markup)
+	EDITS.clear()
+	finish(new, poll(None))
+	check(f"[{command}] once answered, completing leaves the add message as it is", EDITS, [])
+
+old, new, text, markup, by = shown_question()
+bot.schedule_and_tell(new, [old])
+check("decided from the torrent screen, the add message stops asking", (len(EDITS), asks(EDITS[-1][0]), EDITS[-1][1]), (1, False, None))
+
+old, new, text, markup, by = shown_question()
+CLIENT.torrents.pop(old.id)
+finish(new, poll(None))
+check("nor does it go on asking when there is nothing left to replace", (asks(EDITS[-1][0]), EDITS[-1][1], texts()), (False, None, [completed_text(new.name)]))
+
+old, new, text, markup, by = shown_question(notify_completed=False)
+finish(new, poll(None))
+check("with no completion notice to ask in, the question stays where it is", (EDITS, NOTIFIED), ([], []))
+
+old, new, text, markup, by = shown_question()
+markup.row(bot.InlineKeyboardButton("d", callback_data="serDrop"))
+bot.edit_message(1, 100, text, markup)
+EDITS.clear()
+finish(new, poll(None))
+check("the buttons of the series folder stay", button_calls(EDITS[-1][1]), ["serDrop"])
+
+# The question of the series folder goes with it: answering one keeps the other
+both = bot.InlineKeyboardMarkup()
+both.row(bot.InlineKeyboardButton("a", callback_data="addRep|r123456|x"), bot.InlineKeyboardButton("b", callback_data="addRepNo|x"))
+both.row(bot.InlineKeyboardButton("c", callback_data="serMove|x|1"))
+both.row(bot.InlineKeyboardButton("d", callback_data="serDrop"))
+question = bot.get_text("ADD_REPLACE_OFFER", "x", "y")
+series_block = bot.get_text("SERIES_SUGGEST_ONE", "/tv", "Show")
+whole = f"head\n\n{question}\n\n{series_block}"
+told, left = answer("serDrop", whole, both)
+check("dropping the series folder leaves the replacement to answer", (told, button_calls(left)), (f"head\n\n{question}", ["addRep|r123456|x", "addRepNo|x"]))
+fresh()
+new = CLIENT.put(movie())
+both.keyboard[0][1].callback_data = f"addRepNo|{new.id}"
+told, left = answer(f"addRepNo|{new.id}", whole, both)
+check("and answering the replacement leaves the series folder", (told, button_calls(left)),
+	(f"head\n\n{bot.get_text('ADD_REPLACE_KEPT')}\n\n{series_block}", ["serMove|x|1", "serDrop"]))
+
+# The buttons are read back from a rich message
+received = type("Received", (), {"json": {"rich_message": {"blocks": [{"type": "paragraph", "text": "x"},
+	{"type": "buttons", "buttons": [{"text": "A & <B>", "callback_data": "serKeep", "style": "primary"}]}]}}})()
+check("the buttons of a rich message are read back as they were", [(b.text, b.callback_data, b.style) for row in bot.message_keyboard(received).keyboard for b in row],
+	[("A & <B>", "serKeep", "primary")])
+
+check("every rich message was one Telegram takes, with the same text and buttons and none cut", rich_fake.PROBLEMS[:5], [])
 
 if FAILED:
 	print(f"{len(FAILED)} FAILED:\n")

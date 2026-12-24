@@ -41,6 +41,7 @@ os.environ.setdefault("LOCALE_PATH", os.path.join(REPO, "locale"))
 import config
 config.CONFIG_PATH = tempfile.mkdtemp()  # Never touch the real /config
 
+import rich_fake
 import torrent_clients
 from torrent_clients import TorrentStatus
 
@@ -127,6 +128,7 @@ def load_bot(settings):
 
 	bot.bot.send_message = send
 	bot.bot.edit_message_text = lambda text, chat_id, message_id, **kwargs: sent.append((text, kwargs.get("reply_markup"))) or True
+	rich_fake.install(bot)
 	bot.bot.delete_message = lambda *a, **k: True
 	bot.bot.edit_message_reply_markup = lambda *a, **k: True
 	bot.bot.answer_callback_query = lambda *a, **k: True
@@ -411,6 +413,8 @@ if not clients:
 	raise SystemExit(0)
 for name, settings in clients:
 	run(name, settings)
+
+check("every rich message was one Telegram takes, with the same text and buttons and none cut", rich_fake.PROBLEMS[:5], [])
 
 if FAILED:
 	print(f"{len(FAILED)} FAILED:\n")

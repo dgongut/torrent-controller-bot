@@ -39,7 +39,7 @@ Control your torrent client from a single place.
 - ✅ Remove from the manager the torrents that stop seeding at their limit (ratio or seeding time), leaving the downloaded files untouched, with an optional notice (off by default)
 - ✅ Automatic download without asking for the folder, which you can choose
 - ✅ Automatic rename when adding a torrent, optionally including the subfolders and files it contains and the torrents added outside the bot (can be toggled from the settings)
-- ✅ Replace a previous copy: when the name of a download already belongs to another torrent, on completion it offers to delete the old one (with its data), or does it on its own. Also by hand from a torrent's screen, and waiting until it has seeded for some days
+- ✅ Replace a previous copy: when you add something you already had, it offers to delete the old one (with its data) once the download finishes, or does it on its own. Also by hand from a torrent's screen, and waiting until it has seeded for some days
 - ✅ Series folder: a new episode is offered (or sent straight, if you turn it on) to the folder where the previous ones already are, and a new series can get a folder of its own
 - ✅ Automatic mover: when the download folder runs out of space, it moves the oldest torrents to another folder with the same layout (for example from an SSD to the disks)
 - ✅ Warning if the torrent you add may not fit on the disk
@@ -52,6 +52,9 @@ Control your torrent client from a single place.
 It currently supports **Transmission**, **qBittorrent**, **Deluge** and **Synology Download Station** as torrent clients. The internal architecture is client-agnostic, so more clients may be added in the future. Their APIs do not all offer the same operations: the detail is in [what the bot can do with each client](#what-the-bot-can-do-with-each-client).
 
 Looking for it on [![](https://badgen.net/badge/icon/docker?icon=docker&label)](https://hub.docker.com/r/dgongut/torrent-controller-bot)?
+
+> [!IMPORTANT]
+> The buttons are inside the messages, which Telegram added at the end of August 2026: use an up-to-date Telegram app. An older one will not show them.
 
 ## Create your Telegram bot
 
@@ -135,27 +138,39 @@ Things to keep in mind:
 
 ## Replace a previous copy
 
-When you download something you already had (a better copy of the same movie, say), the automatic rename leaves it alone because the old torrent already has its name, and tells you so when it is added. Once the download finishes, the completion notice carries a 🔁 **Replace the previous one** button: after confirming, the bot deletes the old torrent **with its data** and renames the new one to the name it should have (its subfolders and files too, when the automatic rename includes them).
+When you add something you already had (a better copy of the same movie, say), the add message tells you and asks whether to replace it:
 
 ```
-✅ Download completed
-🧲 Weapons (2025) 1080p NF WEB-DL DD+5.1 AV1-HDZ.mkv
-♻️ There is already a torrent named Weapons (2025) - 1080p.mkv
-      [🔁 Replace the previous one]  [❌ Do not replace]
+✅ Added Weapons (2025) 1080p NF WEB-DL DD+5.1 AV1-HDZ.mkv
+📂 /downloads
+
+🔁 Does it replace one you already have?
+🗑️ Weapons (2025) - 1080p.mkv
+📂 /media/movies · 💾 3.1GiB
+If you say yes, I will delete it with its data when the download finishes. Until then nothing is touched.
+      [🔁 Replace the previous one]  [👌 Keep both]
 ```
 
-❌ **Do not replace** leaves both torrents as they are and the notice as a plain completion notice, with no buttons.
-
+- 🔁 **Replace the previous one** schedules it. When the download finishes, the bot deletes the old torrent **with its data** and renames the new one to the name it should have (its subfolders and files too, when the automatic rename includes them). Until then it can be called off from the torrent's screen.
+- 👌 **Keep both** leaves both torrents as they are, and it is not asked again.
 <!-- dockerhub:skip -->
-The old torrent does not have to carry exactly the name the new one would take: if a library renamed the copy (a film called `Origen (2010) - mHD.mkv` next to a `1080p` download, or a series named with the year the library gave it) it is recognised as the same one and offered to replace it. Two series of one title whose years differ by more than two are not paired (another year is another series: `Doctor Who (1963)` is not `Doctor.Who.2005`), though the year a library puts on a season does not count (`Loki S02 (2023)` is `Loki 2021 S02`), and specials (season 0) pair like any other season. That offer **is never made on its own**, not even with the automatic replacement on: it is confirmed with the button. The automatic one stays for the copy that carries exactly the name the new one would take. A copy with a better resolution than the new one is not offered (a `2160p` one next to a `1080p` download; when its name does not say, its video is looked at), nor is one still downloading, nor what only looks alike: another volume or part, a show of another date, the soundtrack or the extras. And since the offer travels in the completion notice, without that notice there is none.
+- **With no answer**, the question moves to the completion notice (the add message is left without it), and there it is confirmed before deleting. It also asks only on completion when it could not be known on adding: with a magnet, whose files are not known yet, or with a torrent added outside the bot.
 <!-- /dockerhub:skip -->
 
-With **"Replace without asking when the name exists"** (in Settings → Replacement, with the automatic rename) it does it on its own when the download finishes and tells you what it deleted. A torrent sharing files with the new one is never replaced, since deleting its data would delete the new download too. Nor does anything get replaced by a download with files left out, or with fewer videos than the old torrent: it is not a whole copy of what would be deleted. And the confirmation deletes exactly what it lists, even if another torrent with that name turns up meanwhile.
+<!-- dockerhub:skip -->
+The old torrent does not have to carry exactly the name the new one would take: if a library renamed the copy (a film called `Origen (2010) - mHD.mkv` next to a `1080p` download, or a series named with the year the library gave it) it is recognised as the same one and offered to replace it. Two series of one title whose years differ by more than two are not paired (another year is another series: `Doctor Who (1963)` is not `Doctor.Who.2005`), though the year a library puts on a season does not count (`Loki S02 (2023)` is `Loki 2021 S02`), and specials (season 0) pair like any other season. That offer **is never made on its own**, not even with the automatic replacement on: it is confirmed with the button. The automatic one stays for the copy that carries exactly the name the new one would take. A copy with a better resolution than the new one is not offered (a `2160p` one next to a `1080p` download; when its name does not say, its video is looked at), nor is one still downloading, nor what only looks alike: another volume or part, a show of another date, the soundtrack or the extras. With the completion notice off it is only asked when adding.
+<!-- /dockerhub:skip -->
+
+With **"Replace without asking when the name exists"** (in Settings → Replacement, with the automatic rename) it does it on its own when the download finishes and tells you what it deleted. A torrent sharing files with the new one is never replaced, since deleting its data would delete the new download too. Nor does anything get replaced by a download with files left out (even if you leave them out after saying yes), or with fewer videos than the old torrent: it is not a whole copy of what would be deleted. And the confirmation deletes exactly what it lists, even if another torrent with that name turns up meanwhile.
 
 <!-- dockerhub:skip -->
 ### Switching it off
 
-If you do not want the bot to replace anything, switch **"Replacement on"** off in **Settings → 🔁 Replacement**. Off, no replacement is offered or done (not without asking either), and the 🔁 **Replace another** button is not on the torrent screens. What was already scheduled is neither lost nor done: it stays on hold, can be cancelled, and goes on when it is switched back on.
+If you do not want the bot to replace anything, switch **"Allow replacing"** off in **Settings → 🔁 Replacement**. Off, no replacement is offered or done (not without asking either), and the 🔁 **Replace another** button is not on the torrent screens. What was already scheduled is neither lost nor done: it stays on hold, can be cancelled, and goes on when it is switched back on.
+
+### Turning only the suggestions off
+
+If you would rather not have replacements offered to you, turn **"Suggest replacements"** off in **Settings → 🔁 Replacement**. It is not asked when adding nor on completion, but 🔁 **Replace another** is still on the torrent screens, and so is the automatic one if you have it on.
 
 ### Minimum seeding time
 

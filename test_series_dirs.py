@@ -311,6 +311,7 @@ os.environ.setdefault("LOCALE_PATH", os.path.join(REPO, "locale"))
 import config
 config.CONFIG_PATH = tempfile.mkdtemp()  # Never touch the real /config
 
+import rich_fake
 import torrent_clients
 from torrent_clients import PermanentTorrentError, TorrentClientError, TorrentStatus
 from torrent_clients.base import TorrentInfo
@@ -449,6 +450,7 @@ def _send(chat_id, text, **kw):
 
 bot.bot.send_message = _send
 bot.bot.edit_message_text = lambda text, chat_id, message_id, **kw: SCREENS.append(("edit", text, kw.get("reply_markup"))) or True
+rich_fake.install(bot)
 bot.bot.edit_message_reply_markup = lambda chat_id, message_id, reply_markup=None: SCREENS.append(("markup", None, reply_markup)) or True
 NOTIFIED = []
 bot.notify = lambda text, chat_id=None, thread_id=None, reply_markup=None: NOTIFIED.append((text, reply_markup)) or _Sent()
@@ -470,7 +472,7 @@ def fresh(**settings):
 def buttons(markup):
 	if markup is None:
 		return []
-	return [(b.text, b.callback_data) for row in markup.keyboard for b in row]
+	return [(rich_fake.label(b), b.callback_data) for row in markup.keyboard for b in row]
 
 
 def button_texts(markup):
@@ -633,6 +635,7 @@ check("separated from the rest", f"\n\n{bot.get_text('SERIES_SUGGEST_ONE', '/med
 added_id = [t for t in CLIENT.torrents.values() if t.name == CLIENT.added][0].id
 check("with Move and Cancel", button_texts(markup),
 	[bot.get_text("BUTTON_SERIES_MOVE", "/media/SERIES/Chicago Fire"), bot.get_text("BUTTON_CANCEL")])
+check("in blue the folder it found", [b.style for row in last()[2].keyboard for b in row], ["primary", None])
 check("Move carries the torrent and the folder", buttons(markup)[0][1],
 	bot.build_call("serMove", added_id, bot.get_dir_id("/media/SERIES/Chicago Fire")))
 check("the callback fits in Telegram", all(len(c.encode()) <= 64 for _, c in buttons(markup)), True)
@@ -793,7 +796,7 @@ CLIENT.added = "Chicago.Fire.S14E04.1080p"
 bot.start_add_flow(1, "Chicago.Fire.S14E04.1080p", magnet="m")
 CLIENT.calls.clear()
 press(buttons(last()[2])[1][1], message_html=roundtrip(last()[1]))
-check("OK only drops the buttons, keeping the message", (last()[0], last()[2]), ("markup", None))
+check("OK only drops the buttons, keeping the message", (last()[0], last()[2], "Chicago.Fire.S14E04.1080p" in last()[1]), ("edit", None, True))
 check("and nothing is moved", [c for c in CLIENT.calls if c[0] == "move"], [])
 
 fresh(auto_download=True, auto_move_series=True, auto_download_dir="/media/incoming")
@@ -1571,10 +1574,10 @@ press(bot.build_call("newSerSet", bot.get_dir_id("/media/SERIES/Chicago Fire")))
 kind, text, markup = last()
 check("picking a series folder warns instead of saving", (bot_settings.get("new_series_dir"),
 	text), ("", "⚠️ " + bot.get_text("NEW_SERIES_DIR_LOOKS_SERIES", "/media/SERIES/Chicago Fire", "Chicago Fire", "/media/SERIES/Chicago Fire/The Bear")))
-check("offering another folder first, then using it anyway, then cancel", buttons(markup), [
+check("offering another folder first, then using it anyway, then the ways out", buttons(markup), [
 	(bot.get_text("BUTTON_NEW_SERIES_DIR_OTHER"), bot.build_call("newSerMenu", 0)),
 	(bot.get_text("BUTTON_NEW_SERIES_DIR_FORCE"), bot.build_call("newSerForce", bot.get_dir_id("/media/SERIES/Chicago Fire"))),
-	(bot.get_text("BUTTON_CANCEL"), bot.settings_call("add"))])
+	(bot.get_text("BUTTON_BACK"), bot.settings_call("add")), (bot.get_text("BUTTON_CLOSE"), bot.build_call("cerrar"))])
 press(buttons(markup)[1][1])
 check("using it anyway saves it", bot_settings.get("new_series_dir"), "/media/SERIES/Chicago Fire")
 press(bot.build_call("newSerSet", bot.get_dir_id("/media/SERIES")))
@@ -1679,8 +1682,8 @@ check("the limits row leads to the limits, and says there is none", labels[0], b
 check("where the speed row tells the speed", button_texts(bot.build_settings("limits")[1])[0], bot.get_text("SETTINGS_ROW_SPEED", bot.get_text("NO_LIMIT")))
 check("the notices row counts them", labels[1], bot.get_text("SETTINGS_ROW_NOTIFY", 2, 4))
 check("the add row tells the mode", labels[2], bot.get_text("SETTINGS_ROW_ADD", bot.get_text("ADD_MODE_ASK")))
-check("the rename row tells its state", labels[3], bot.get_text("SETTINGS_ROW_RENAME", "❌"))
-check("the replacement row tells how long it waits", labels[4], bot.get_text("SETTINGS_ROW_REPLACE", bot.get_text("REPLACE_ROW_NOW")))
+check("the rename row tells its state", labels[3], bot.get_text("SETTINGS_ROW_RENAME"))
+check("the replacement row tells how long it waits", labels[4], "✅ " + bot.get_text("SETTINGS_ROW_REPLACE", bot.get_text("REPLACE_ROW_NOW")))
 check("the favorites row counts them", labels[5], bot.get_text("SETTINGS_ROW_FAV_DIRS", 0))
 check("an unknown screen is the main one", title_of(screen(bot.build_call("settings", "nope"))[0]), bot.get_text("SETTINGS_TITLE", "Fake 1.0"))
 
@@ -1781,7 +1784,7 @@ def labelled(call):
 fresh()
 text, shown = labelled(bot.build_call("settings", "speed"))
 check("the speed screen has the turtle with its state and one button per limit telling it, then the way back to the limits",
-	shown, [(f"❌ {bot.get_text('BUTTON_TOGGLE_ALT_SPEED')}", bot.build_call("toggleAltSpeed")),
+	shown, [(bot.get_text("BUTTON_TOGGLE_ALT_SPEED"), bot.build_call("toggleAltSpeed")),
 		(bot.get_text("SETTINGS_DOWN_LIMIT", bot.get_text("NO_LIMIT")), bot.build_call("settings", "speedDown")),
 		(bot.get_text("SETTINGS_UP_LIMIT", bot.get_text("NO_LIMIT")), bot.build_call("settings", "speedUp")),
 		(bot.get_text("BUTTON_BACK"), bot.build_call("settings", "limits")), (bot.get_text("BUTTON_CLOSE"), bot.build_call("cerrar"))])
@@ -1986,6 +1989,8 @@ for lang, texts in locales.items():
 	check(f"and differently in {lang}", len(set(prefixes)), len(prefixes))
 	check(f"the add message keeps its 📂 line in {lang}", "\n📂 <code>$2</code>" in texts["ADD_OK"], True)
 	check(f"and the external notice in {lang}", "\n📂 <code>$2</code>" in texts["NOTIFY_EXTERNAL_ADDED"], True)
+
+check("every rich message was one Telegram takes, with the same text and buttons and none cut", rich_fake.PROBLEMS[:5], [])
 
 if FAILED:
 	print(f"{len(FAILED)} FAILED:\n")

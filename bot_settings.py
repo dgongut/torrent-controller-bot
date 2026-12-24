@@ -29,6 +29,7 @@ DEFAULTS = {
 	"auto_replace": False,  # Only used when auto_rename is enabled: on completion, replaces the torrent holding its name
 	# The switch of the replacement, by name or by hand: off, it is neither offered nor done, and what was scheduled waits
 	"replace_enabled": True,
+	"replace_suggest": True,  # Offers to replace what an added or finished torrent looks like a newer version of
 	# Days a torrent has to have seeded before another one replaces it, 0 for
 	# none: until then the replacement is scheduled, see pending_replaces.py
 	"replace_min_seed_days": 0,

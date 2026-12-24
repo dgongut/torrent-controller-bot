@@ -12,17 +12,19 @@ import telebot
 import functools
 import threading
 import time
+import types
 import unicodedata
 import uuid
 from collections import Counter
 from config import *
 from datetime import datetime
 from urllib.parse import urljoin
-from telebot.types import ForceReply
+from telebot.apihelper import ApiTelegramException
 from telebot.types import InlineKeyboardButton
 from telebot.types import InlineKeyboardMarkup
+from telebot.types import InputRichMessage
 from logger import debug, error, mask_library_log, mask_tracebacks, warning
-from message_queue import MessageQueue, describe_error
+from message_queue import MessageQueue, describe_error, not_delivered, retry_after
 from name_parser import FIELD_ALIASES, DEFAULT_MOVIE_TEMPLATE, DEFAULT_SERIES_TEMPLATE, DEFAULT_SEASON_PACK_TEMPLATE, SUBTITLE_EXTENSIONS, TemplateError, VALID_EXTENSIONS, comparable_text, companion_subtitle_name, is_sample_file, parse_metadata, series_auto_dir, series_dir_candidates, series_identity, suggest_file_name, suggest_folder_name, suggest_name, validate_template
 from torrent_clients import DuplicateTorrentError, RestartRequiredError, expected_torrent_ids, FILE_HIGH, FILE_LOW, FILE_NORMAL, FILE_SKIP, PermanentTorrentError, RATIO_MODE_GLOBAL, RATIO_MODE_NONE, RATIO_MODE_TORRENT, TorrentClientError, TorrentStatus, client_class, content_root, create_client, LazyClient
 import auto_mover
@@ -33,7 +35,7 @@ import pending_replaces
 import telemetry
 import tracker_limits
 
-VERSION = "1.18.0"
+VERSION = "1.19.0"
 
 if LANGUAGE.lower() not in ("es", "en"):
 	error("LANGUAGE only can be ES/EN")
@@ -361,21 +363,218 @@ def message_thread(message):
 	return normalize_thread(getattr(message, "message_thread_id", None))
 
 
+# Widths inside a message bubble on a phone, in points: what a row of buttons
+# has, the gap between two, what a button loses on its sides, and a letter
+ROW_WIDTH, BUTTON_GAP, BUTTON_PADDING, LETTER_WIDTH = 285, 6, 12, 6.8
+
+
+# Colors only where they say something: red deletes, green confirms or marks
+# what is chosen or on, blue is what the bot worked out by itself (the ones with
+# the wand, the folder of a series), and the rest have none
+STYLE_DELETE, STYLE_ON, STYLE_SUGGESTED = "danger", "success", "primary"
+
+
+def option_button(text, chosen, call):
+	"""One of several to choose from, or a switch: green when it is the one in
+	force or it is on"""
+	return InlineKeyboardButton(text, callback_data=call, style=STYLE_ON if chosen else None)
+
+
+def label_width(text):
+	"""Roughly how wide a button text is, in letters"""
+	return sum(0 if char in "\ufe0f\u200d" else 0.5 if char == " " else 2.7 if ord(char) >= 0x2190 else 1 for char in text)
+
+
+def fit_row(row):
+	"""A row of buttons as the rows it takes for no text to be cut: the
+	buttons of a row are all as wide, and they are narrower inside a message"""
+	room = ((ROW_WIDTH - BUTTON_GAP * (len(row) - 1)) / len(row) - BUTTON_PADDING) / LETTER_WIDTH
+	if len(row) == 1 or max(label_width(button.text) for button in row) <= room:
+		return [row]
+	half = len(row) // 2
+	return fit_row(row[:half]) + fit_row(row[half:])
+
+
+def rich_message(text, markup):
+	"""A screen as a rich message: the text and its buttons under it, inside
+	the message. A line break is nothing there, so each block of text between
+	blank lines is a paragraph and the rest of the breaks are tags"""
+	parts = []
+	for piece in re.split(r"(<pre>.*?</pre>)", text, flags=re.DOTALL):
+		if piece.startswith("<pre>"):
+			parts.append(piece)
+			continue
+		for block in re.split(r"\n{2,}", piece.strip("\n")):
+			if block:
+				parts.append(f"<p>{block.replace(chr(10), '<br>')}</p>")
+	for row in (fitted for row in markup.keyboard if row for fitted in fit_row(row)):
+		parts.append("<tg-button-row>")
+		for button in row:
+			style = f' style="{button.style}"' if button.style else ""
+			parts.append(f'<tg-button type="callback_data"{style} data="{html.escape(button.callback_data)}">{html.escape(button.text)}</tg-button>')
+		parts.append("</tg-button-row>")
+	return InputRichMessage(html="".join(parts))
+
+
+def message_keyboard(message):
+	"""The buttons a message of the bot has, inside or under it, to keep the
+	ones that still stand when another is pressed. None when it has none"""
+	rich = (getattr(message, "json", None) or {}).get("rich_message")
+	if not rich:
+		return getattr(message, "reply_markup", None)
+	rows = [[InlineKeyboardButton(_rich_plain(button.get("text") or ""), callback_data=button["callback_data"], style=button.get("style"))
+			for button in block["buttons"] if button.get("callback_data")]
+			for block in rich.get("blocks") or [] if block.get("type") == "buttons"]
+	return InlineKeyboardMarkup(keyboard=rows) if any(rows) else None
+
+
+def only_buttons(markup, commands):
+	"""The rows of a keyboard whose buttons are of those commands, None when there is none"""
+	rows = [row for row in getattr(markup, "keyboard", None) or [] if row and (row[0].callback_data or "").split("|")[0] in commands]
+	return InlineKeyboardMarkup(keyboard=rows) if rows else None
+
+
+def goes_inside(markup):
+	"""Whether the buttons go inside the message. Not the ones of a question
+	that forces the reply: that only exists for a keyboard under it"""
+	return isinstance(markup, InlineKeyboardMarkup) and any(markup.keyboard) and not markup.force_reply
+
+
+def is_message_gone(e):
+	"""The message to edit was deleted, or Telegram does not let it change"""
+	return "message to edit not found" in str(e) or "message can't be edited" in str(e)
+
+
+def is_rich_refused(e):
+	"""Telegram answered that it does not take the message as a rich one, so
+	it is worth sending it plain. Not when the plain one would fail as well"""
+	return (isinstance(e, ApiTelegramException) and e.error_code == 400
+			and not is_message_gone(e) and "message is not modified" not in str(e))
+
+
+def deliver_rich(rich, plain):
+	"""rich(), or plain() when Telegram refuses it: the same screen with its
+	buttons under it, so nobody is left without them"""
+	try:
+		return rich()
+	except Exception as e:
+		if not is_rich_refused(e):
+			raise
+		warning(f"Telegram refused a rich message, sending it plain: {describe_error(e)}")
+		return plain()
+
+
 def send_message(chat_id, text, reply_markup=None, thread_id=None):
-	kwargs = {"parse_mode": "HTML", "reply_markup": reply_markup, "disable_web_page_preview": True}
+	text, reply_markup = without_closed_question(text, reply_markup)
+	text = clamp_text(text)
+	where = {}
 	thread_id = normalize_thread(thread_id)
 	if thread_id:
-		kwargs["message_thread_id"] = thread_id
-	return message_queue.enqueue_and_wait(bot.send_message, chat_id, clamp_text(text), **kwargs)
+		where["message_thread_id"] = thread_id
+
+	def plain():
+		return bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=reply_markup, disable_web_page_preview=True, **where)
+
+	def send():
+		if not goes_inside(reply_markup):
+			return plain()
+		return deliver_rich(lambda: bot.send_rich_message(chat_id, rich_message(text, reply_markup), **where), plain)
+
+	sent = message_queue.enqueue_and_wait(send)
+	if sent:
+		remember_add_question(chat_id, sent.message_id, text, reply_markup)
+	return sent
 
 
-def edit_message(chat_id, message_id, text, reply_markup=None):
-	try:
-		return bot.edit_message_text(clamp_text(text), chat_id, message_id, parse_mode="HTML", reply_markup=reply_markup, disable_web_page_preview=True)
-	except Exception as e:
-		if "message is not modified" not in str(e):
-			warning(f"Cannot edit message {message_id}: {e}")
-		return None
+EDIT_ATTEMPTS = 3
+
+
+def _edit(chat_id, message_id, text, reply_markup, retry=True):
+	"""(what Telegram answered, whether the message certainly does not show
+	it). Editing twice does no harm, so it is tried again when Telegram asks
+	to wait or was not reached"""
+	if holds_question(chat_id, message_id):
+		# A screen that took long to build, for a tap from before the question
+		debug(f"Message {message_id} holds a question now, not painted over")
+		return None, False
+	text, reply_markup = without_closed_question(text, reply_markup)
+	text = clamp_text(text)
+
+	def plain():
+		return bot.edit_message_text(text, chat_id, message_id, parse_mode="HTML", reply_markup=reply_markup, disable_web_page_preview=True)
+
+	def edit():
+		if not goes_inside(reply_markup):
+			return plain()
+		return deliver_rich(lambda: bot.edit_message_text(chat_id=chat_id, message_id=message_id, rich_message=rich_message(text, reply_markup)), plain)
+
+	for attempt in range(1, EDIT_ATTEMPTS + 1):
+		try:
+			answered = edit()
+			remember_add_question(chat_id, message_id, text, reply_markup)
+			return answered, False
+		except Exception as e:
+			if "message is not modified" in str(e):
+				return None, False
+			wait = retry_after(e) if retry_after(e) is not None else attempt if not_delivered(e) else None
+			if retry and wait is not None and attempt < EDIT_ATTEMPTS:
+				time.sleep(wait)
+				continue
+			warning(f"Cannot edit message {message_id}: {describe_error(e)}")
+			# A read that timed out may have been painted: that one is not known
+			return None, is_message_gone(e) or isinstance(e, ApiTelegramException) or not_delivered(e)
+
+
+def edit_message(chat_id, message_id, text, reply_markup=None, retry=True):
+	return _edit(chat_id, message_id, text, reply_markup, retry)[0]
+
+
+def show_screen(chat_id, message_id, text, reply_markup=None, thread_id=None):
+	"""Paints a screen over message_id, or as a new message when there is none
+	or it cannot be painted there. Returns the id of the message that shows
+	it, None if none"""
+	if message_id and not _edit(chat_id, message_id, text, reply_markup)[1]:
+		return message_id
+	sent = send_message(chat_id, text, reply_markup=reply_markup, thread_id=thread_id)
+	return sent.message_id if sent else None
+
+
+_RICH_TAGS = {"bold": "b", "italic": "i", "underline": "u", "strikethrough": "s", "code": "code"}
+
+
+def _rich_text_html(text):
+	"""A RichText as Telegram gives it (a string, a list, or an object with a
+	type and more text) in the HTML of a plain message"""
+	if isinstance(text, str):
+		return html.escape(text, quote=False)
+	if isinstance(text, list):
+		return "".join(_rich_text_html(part) for part in text)
+	inner = _rich_text_html(text.get("text") or "")
+	if text.get("type") in _RICH_TAGS:
+		tag = _RICH_TAGS[text["type"]]
+		return f"<{tag}>{inner}</{tag}>"
+	# A link written as such by Telegram (its text is the address) needs no tag
+	if text.get("type") == "url" and text.get("url") and text.get("text") != text["url"]:
+		return f'<a href="{html.escape(text["url"])}">{inner}</a>'
+	return inner
+
+
+def _rich_plain(text):
+	return html.unescape(re.sub(r"<[^>]*>", "", _rich_text_html(text)))
+
+
+def message_text_html(message):
+	"""The HTML of the text of a message of the bot, rich or not and without
+	its buttons, to update it. None when Telegram does not give it"""
+	rich = (getattr(message, "json", None) or {}).get("rich_message")
+	if not rich:
+		return getattr(message, "html_text", None)
+	blocks = []
+	for block in rich.get("blocks") or []:
+		if block.get("text"):
+			text = _rich_text_html(block["text"])
+			blocks.append(f"<pre>{text}</pre>" if block.get("type") == "pre" else text)
+	return "\n\n".join(blocks) or None
 
 
 def send_notice(chat_id, text, thread_id=None):
@@ -399,10 +598,14 @@ def delete_message(chat_id, message_id):
 		return False
 
 
-def remove_markup(chat_id, message_id):
+def remove_markup(chat_id, message_id, message_html=None):
 	"""Takes the buttons away from a message. A second tap on a button that
 	already did it gets "message is not modified" from Telegram, which must
-	not be painted over the message as an error"""
+	not be painted over the message as an error. The buttons inside a rich
+	message are part of it: it is painted again with only its text (message_html)"""
+	if message_html:
+		edit_message(chat_id, message_id, message_html)
+		return
 	try:
 		bot.edit_message_reply_markup(chat_id, message_id, reply_markup=None)
 	except Exception as e:
@@ -869,19 +1072,12 @@ def show_dashboard(chat_id, message_id=None, thread_id=None):
 		text, markup = build_dashboard(refreshing=True)
 	except TorrentClientError as e:
 		text = client_error_text(e)
-		if message_id:
-			edit_message(chat_id, message_id, text)
-		else:
-			send_message(chat_id, text, thread_id=thread_id)
+		show_screen(chat_id, message_id, text, thread_id=thread_id)
 		return
 
-	if message_id:
-		edit_message(chat_id, message_id, text, markup)
-	else:
-		sent = send_message(chat_id, text, reply_markup=markup, thread_id=thread_id)
-		if not sent:
-			return
-		message_id = sent.message_id
+	message_id = show_screen(chat_id, message_id, text, markup, thread_id=thread_id)
+	if not message_id:
+		return
 	start_live_view(chat_id, message_id, thread_id, build_dashboard, build_call("refreshDashboard"))
 
 
@@ -969,7 +1165,7 @@ def _live_refresher(chat_id, thread_id, message_id, generation, build, refresh_c
 			# An identical screen is not sent: it is a wasted call to Telegram
 			current = (text, markup.to_json() if markup else None)
 			if current != last:
-				edit_message(chat_id, message_id, text, markup)
+				edit_message(chat_id, message_id, text, markup, retry=False)
 				last = current
 		return not gone
 
@@ -998,6 +1194,8 @@ def start_live_view(chat_id, message_id, thread_id, build, refresh_call=None):
 	"""Starts repainting a screen already painted with build(refreshing=True).
 	It becomes the live screen of its chat or topic, replacing the previous
 	one. refresh_call repaints it by hand, offered if the last repaint fails"""
+	if holds_question(chat_id, message_id):
+		return  # Not painted either, see _edit
 	key = (chat_id, normalize_thread(thread_id))
 	with _live_views_lock:
 		_live_generation[0] += 1
@@ -1072,8 +1270,8 @@ def build_sort_menu(filter_key):
 	key, reverse = current_sort()
 	text = get_text("SORT_TITLE", sort_label(key, reverse))
 	markup = InlineKeyboardMarkup(row_width=2)
-	markup.add(*[InlineKeyboardButton(f"{'✅ ' if option == key else ''}{sort_label(option, reverse if option == key else False, short=True)}",
-									callback_data=build_call("sortSet", filter_key, LIST_SORTS[option][0]))
+	markup.add(*[option_button(sort_label(option, reverse if option == key else False, short=True), option == key,
+							build_call("sortSet", filter_key, LIST_SORTS[option][0]))
 				for option in available_sorts()])
 	markup.row(InlineKeyboardButton(get_text("BUTTON_SORT_REVERSE"), callback_data=build_call("sortSet", filter_key, "x")))
 	markup.row(
@@ -1182,7 +1380,7 @@ def mass_menu_rows(filter_key, total):
 		rows.append([InlineKeyboardButton(get_text("BUTTON_TRACKER_LIMITS_OF", "📌" if tracker_limits.get_rule(tracker) else "➕"),
 										callback_data=build_call("tlRule", tracker_limits.tracker_key(tracker), filter_key))])
 	if total > 0:
-		rows.append([InlineKeyboardButton(get_text("BUTTON_MASS_DELETE"), callback_data=build_call("mass", "delete", filter_key))])
+		rows.append([InlineKeyboardButton(get_text("BUTTON_MASS_DELETE"), callback_data=build_call("mass", "delete", filter_key), style=STYLE_DELETE)])
 	return rows
 
 
@@ -1212,22 +1410,30 @@ def render_list(chat_id, message_id, filter_key, page, thread_id=None):
 		text = client_error_text(e)
 		markup = back_close_markup()
 		live = False
-	if message_id:
-		edit_message(chat_id, message_id, text, markup)
-	else:
-		sent = send_message(chat_id, text, reply_markup=markup, thread_id=thread_id)
-		message_id = sent.message_id if sent else None
+	message_id = show_screen(chat_id, message_id, text, markup, thread_id=thread_id)
 	if live and message_id:
 		start_live_view(chat_id, message_id, thread_id, lambda refreshing: build_list(filter_key, page, refreshing, order),
 						build_call("list", filter_key, page))
 
 
-def back_close_markup(back_call=None):
-	markup = InlineKeyboardMarkup()
-	markup.row(
+def back_close_row(back_call=None):
+	return [
 		InlineKeyboardButton(get_text("BUTTON_BACK"), callback_data=back_call or build_call("dashboard")),
 		InlineKeyboardButton(get_text("BUTTON_CLOSE"), callback_data=build_call("cerrar")),
-	)
+	]
+
+
+def leave_row(call):
+	"""The way out of a choice: a cancel button when leaving calls something
+	off (the torrent is not added), and otherwise the ones of any screen"""
+	if call.split("|")[0] == "cancelAdd":
+		return [InlineKeyboardButton(get_text("BUTTON_CANCEL"), callback_data=call)]
+	return back_close_row(call)
+
+
+def back_close_markup(back_call=None):
+	markup = InlineKeyboardMarkup()
+	markup.row(*back_close_row(back_call))
 	return markup
 
 
@@ -1341,7 +1547,8 @@ def build_detail(torrent_id, filter_key, page, refreshing=False):
 	markup.row(*first_row)
 	action_row = []
 	if client.supports_rename:
-		action_row.append(InlineKeyboardButton(get_text(rename_key(torrent, "BUTTON_RENAME")), callback_data=build_call("rename", torrent.id, filter_key, page)))
+		action_row.append(InlineKeyboardButton(get_text(rename_key(torrent, "BUTTON_RENAME")), callback_data=build_call("rename", torrent.id, filter_key, page),
+											style=STYLE_SUGGESTED if torrent_is_folder(torrent) else None))
 	# An auto managed torrent takes its directory from its category, and moving
 	# it by hand is what drops it out of automatic management: the category is
 	# the only control offered for it, with the move as an informed way out
@@ -1368,7 +1575,7 @@ def build_detail(torrent_id, filter_key, page, refreshing=False):
 	# Replacing another torrent with this one, or forgetting the replacement it
 	# is in. One that is to be replaced can still replace another
 	replace_ctx = new_nav_context(torrent.id, filter_key, page)
-	last_row = [InlineKeyboardButton(get_text("BUTTON_DELETE"), callback_data=build_call("delete", torrent.id, filter_key, page))]
+	last_row = [InlineKeyboardButton(get_text("BUTTON_DELETE"), callback_data=build_call("delete", torrent.id, filter_key, page), style=STYLE_DELETE)]
 	replaces, replaced = pending_replaces.get(torrent.id), pending_replaces.replaced_by(torrent.id)
 	if replaces and replaced:
 		# In the middle of a chain: which of the two is called off has to be said
@@ -1745,8 +1952,7 @@ def priority_row(current, set_call):
 	levels = download_priorities()
 	if len(levels) < 2:
 		return []
-	return [InlineKeyboardButton(f"{'✅ ' if level == current else ''}{priority_label(level)}",
-								callback_data=f"{set_call}|{FILE_PRIORITY_CODES[level]}") for level in levels]
+	return [option_button(priority_label(level), level == current, f"{set_call}|{FILE_PRIORITY_CODES[level]}") for level in levels]
 
 
 def wanted_files_line(torrent, folder=""):
@@ -1897,7 +2103,7 @@ def build_files(ctx_id, torrent_id, filter_key, page, folder_index, file_page, r
 		markup.row(*folder_row)
 	files_plan, folders_plan, _ = build_full_plan(torrent, within=folder) if client.supports_rename else ([], [], [])
 	if files_plan or folders_plan:
-		markup.row(InlineKeyboardButton(get_text("BUTTON_FILES_RENAME_ALL"), callback_data=build_call("filesAll", ctx_id, folder_index, file_page)))
+		markup.row(InlineKeyboardButton(get_text("BUTTON_FILES_RENAME_ALL"), callback_data=build_call("filesAll", ctx_id, folder_index, file_page), style=STYLE_SUGGESTED))
 	text += f"\n\n{live_footer(refreshing)}"
 	markup.row(*live_buttons(refreshing, build_call("files", ctx_id, folder_index, file_page),
 		InlineKeyboardButton(get_text("BUTTON_BACK"), callback_data=build_call("info", torrent_id, filter_key, page)),
@@ -2007,7 +2213,7 @@ def build_file_detail(torrent, path, size, ctx_id, folder_index, file_page, file
 		subtitles = subtitle_renames(torrent, path, suggested)
 		if subtitles:
 			lines.append(get_text("FILE_SUBTITLES", len(subtitles)))
-		markup.add(InlineKeyboardButton(get_text("BUTTON_RENAME_AUTO"), callback_data=file_call("fileAuto", ctx_id, folder_index, file_page, file_index, path)))
+		markup.add(InlineKeyboardButton(get_text("BUTTON_RENAME_AUTO"), callback_data=file_call("fileAuto", ctx_id, folder_index, file_page, file_index, path), style=STYLE_SUGGESTED))
 	elif is_video_file(path) and client.supports_rename:
 		# One line: the screen is also where the download of the file is chosen
 		lines.append("")
@@ -2059,7 +2265,7 @@ def build_folder_detail(torrent, folder, ctx_id, folder_index, file_page):
 	if suggested:
 		lines.append("")
 		lines.append(get_text("FILE_SUGGEST", html.escape(suggested)))
-		markup.add(InlineKeyboardButton(get_text("BUTTON_RENAME_AUTO"), callback_data=build_call("folderAuto", ctx_id, folder_index, file_page)))
+		markup.add(InlineKeyboardButton(get_text("BUTTON_RENAME_AUTO"), callback_data=build_call("folderAuto", ctx_id, folder_index, file_page), style=STYLE_SUGGESTED))
 	else:
 		lines.append("")
 		lines.append(get_text("FOLDER_NO_SUGGESTION"))
@@ -2264,7 +2470,7 @@ def build_category_markup(cat_call, cancel_call, include_none=True, extra_rows=N
 		markup.add(InlineKeyboardButton(get_text("BUTTON_CATEGORY_NONE"), callback_data=cat_call(get_cat_id(""))))
 	for row in extra_rows or []:
 		markup.add(row)
-	markup.add(InlineKeyboardButton(get_text("BUTTON_CANCEL"), callback_data=cancel_call))
+	markup.row(*leave_row(cancel_call))
 	return markup
 
 
@@ -2338,17 +2544,17 @@ def ratio_option_rows(limit, selected, set_call, ask_call, with_global=False):
 	the one in force and selected the option it came from ("g" the manager's,
 	"n" none, "v" a value, "" unknown)"""
 	def option(text, value, chosen):
-		return InlineKeyboardButton(("✅ " if chosen else "") + text, callback_data=set_call(value))
+		return option_button(text, chosen, set_call(value))
 
 	first = [option(get_text("BUTTON_RATIO_NONE"), "n", selected == "n")]
 	if with_global:
 		first.insert(0, option(get_text("BUTTON_RATIO_GLOBAL"), "g", selected == "g"))
 	custom = selected == "v" and limit not in RATIO_PRESETS
-	custom_text = ("✅ " if custom else "") + get_text("BUTTON_RATIO_CUSTOM") + (f" ({decimal(f'{limit:g}')})" if custom else "")
+	custom_text = get_text("BUTTON_RATIO_CUSTOM") + (f" ({decimal(f'{limit:g}')})" if custom else "")
 	return [
 		first,
 		[option(decimal(f"{preset:g}"), f"{preset:g}", selected == "v" and limit == preset) for preset in RATIO_PRESETS],
-		[InlineKeyboardButton(custom_text, callback_data=ask_call)],
+		[option_button(custom_text, custom, ask_call)],
 	]
 
 
@@ -2611,7 +2817,7 @@ def build_tracker_rule_screen(tracker, back_filter="", done=None):
 			InlineKeyboardButton(get_text("BUTTON_TORRENT_UP_LIMIT"), callback_data=build_call("tlSpeedAsk", key, "up", *extra)),
 		)
 	if rule is not None:
-		markup.row(InlineKeyboardButton(get_text("BUTTON_TRACKER_LIMITS_DELETE"), callback_data=build_call("tlDel", key, *extra)))
+		markup.row(InlineKeyboardButton(get_text("BUTTON_TRACKER_LIMITS_DELETE"), callback_data=build_call("tlDel", key, *extra), style=STYLE_DELETE))
 	markup.row(
 		InlineKeyboardButton(get_text("BUTTON_BACK"), callback_data=tracker_rule_back(back_filter)),
 		InlineKeyboardButton(get_text("BUTTON_CLOSE"), callback_data=build_call("cerrar")),
@@ -2627,7 +2833,7 @@ def build_tracker_rule_delete(tracker, back_filter=""):
 	markup = InlineKeyboardMarkup(row_width=1)
 	markup.add(InlineKeyboardButton(get_text("BUTTON_TRACKER_LIMITS_DELETE_RESTORE"), callback_data=build_call("tlDelOk", key, "1", *extra)))
 	markup.add(InlineKeyboardButton(get_text("BUTTON_TRACKER_LIMITS_DELETE_KEEP"), callback_data=build_call("tlDelOk", key, "0", *extra)))
-	markup.add(InlineKeyboardButton(get_text("BUTTON_CANCEL"), callback_data=build_call("tlRule", key, *extra)))
+	markup.row(*back_close_row(build_call("tlRule", key, *extra)))
 	return text, markup
 
 
@@ -2670,10 +2876,10 @@ def build_settings_tracker_limits(page=0):
 	return "\n".join(lines), settings_nav(markup, back=settings_call("limits"))
 
 
-def send_tracker_rule_screen(chat_id, thread_id, tracker, back_filter, done):
+def send_tracker_rule_screen(chat_id, thread_id, tracker, back_filter, done, message_id=None):
 	"""After a typed value: back on the rule, as when a preset is pressed"""
 	text, markup = build_tracker_rule_screen(tracker, back_filter, done=done)
-	send_message(chat_id, text, reply_markup=markup, thread_id=thread_id)
+	show_screen(chat_id, message_id, text, markup, thread_id=thread_id)
 
 
 # ---------------------------------------------------------------------------
@@ -2713,12 +2919,12 @@ def build_dir_markup(dir_call, write_call, cancel_call, page_parts=None, page=0,
 	page = max(0, min(int(page), pages - 1))
 	start = page * MAX_DIR_BUTTONS
 	for directory in dirs[start:start + MAX_DIR_BUTTONS]:
-		icon = "✨" if directory in suggested else "📂"
-		markup.add(InlineKeyboardButton(f"{icon} {truncate_dir(directory)}", callback_data=dir_call(get_dir_id(directory))))
+		icon, style = ("✨", STYLE_SUGGESTED) if directory in suggested else ("📂", None)
+		markup.add(InlineKeyboardButton(f"{icon} {truncate_dir(directory)}", callback_data=dir_call(get_dir_id(directory)), style=style))
 	if pages > 1 and page_parts:
 		markup.row(*pagination_row(page, pages, *page_parts))
 	markup.add(InlineKeyboardButton(get_text("BUTTON_WRITE_DIR"), callback_data=write_call))
-	markup.add(InlineKeyboardButton(get_text("BUTTON_CANCEL"), callback_data=cancel_call))
+	markup.row(*leave_row(cancel_call))
 	return markup
 
 
@@ -3143,7 +3349,7 @@ def series_suggestion(torrent, current_dir):
 	markup = InlineKeyboardMarkup(row_width=1)
 	for directory in dirs:
 		markup.add(InlineKeyboardButton(get_text("BUTTON_SERIES_MOVE", truncate_dir(directory)),
-										callback_data=build_call("serMove", torrent.id, get_dir_id(directory))))
+										callback_data=build_call("serMove", torrent.id, get_dir_id(directory)), style=STYLE_SUGGESTED))
 	markup.add(InlineKeyboardButton(get_text("BUTTON_CANCEL"), callback_data=build_call("serDrop")))
 	count_usage("auto_series_suggestion")
 	return text, markup
@@ -3161,6 +3367,12 @@ def series_placed(torrent_id, title, previous_dir, new=False):
 		markup.row(InlineKeyboardButton(get_text("BUTTON_SERIES_UNDO"), callback_data=build_call("serUndo", torrent_id, get_dir_id(previous_dir))),
 				InlineKeyboardButton(get_text("BUTTON_SERIES_KEEP"), callback_data=build_call("serKeep")))
 	return text, markup
+
+
+# The two questions an add message can carry, each with its own buttons:
+# answering one leaves the other as it was
+SERIES_COMMANDS = ("serMove", "serDrop", "serUndo", "serKeep")
+ADD_REPLACE_COMMANDS = ("addRep", "addRepNo")
 
 
 def without_series_block(message_html):
@@ -3184,9 +3396,10 @@ def with_dir_line(message_html, new_dir):
 	return _DIR_LINE.sub(lambda _match: f"📂 <code>{html.escape(new_dir, quote=False)}</code>", message_html, count=1)
 
 
-def place_series_from_message(chat_id, message_id, message_html, torrent_id, dir_id):
+def place_series_from_message(chat_id, message_id, message_html, torrent_id, dir_id, kept=None):
 	"""A button under an add message sends the torrent to dir_id: the message
-	itself is updated, showing the new folder in its 📂 line"""
+	itself is updated, showing the new folder in its 📂 line. kept are the
+	buttons of the other question of the message, still to be answered"""
 	base = without_series_block(message_html)
 
 	def wrap(text):
@@ -3194,7 +3407,7 @@ def place_series_from_message(chat_id, message_id, message_html, torrent_id, dir
 
 	new_dir = get_dir_by_id(dir_id)
 	if new_dir is None:
-		edit_message(chat_id, message_id, wrap(get_text("SERIES_EXPIRED")))
+		edit_message(chat_id, message_id, wrap(get_text("SERIES_EXPIRED")), kept)
 		return
 	torrent = client.get_torrent(torrent_id)
 	if torrent is None:
@@ -3205,7 +3418,7 @@ def place_series_from_message(chat_id, message_id, message_html, torrent_id, dir
 		release_new_series_folder(torrent.download_dir)
 	progress_text = wrap(get_text("SERIES_MOVING", html.escape(new_dir)))
 	success_text = with_dir_line(base, new_dir) if base else get_text("SERIES_MOVED", html.escape(new_dir))
-	deliver_move_order(chat_id, [torrent_id], new_dir, progress_text, success_text, message_id=message_id, wrap=wrap)
+	deliver_move_order(chat_id, [torrent_id], new_dir, progress_text, success_text, message_id=message_id, wrap=wrap, reply_markup=kept)
 
 
 # ---------------------------------------------------------------------------
@@ -3326,7 +3539,7 @@ def new_series_dir_warning(directory, problem):
 	markup = InlineKeyboardMarkup(row_width=1)
 	markup.add(InlineKeyboardButton(get_text("BUTTON_NEW_SERIES_DIR_OTHER"), callback_data=build_call("newSerMenu", 0)))
 	markup.add(InlineKeyboardButton(get_text("BUTTON_NEW_SERIES_DIR_FORCE"), callback_data=build_call("newSerForce", dir_id)))
-	markup.add(InlineKeyboardButton(get_text("BUTTON_CANCEL"), callback_data=settings_call("add")))
+	markup.row(*back_close_row(settings_call("add")))
 	return f"⚠️ {problem}", markup
 
 
@@ -3348,7 +3561,7 @@ SETTING_SCREENS = {
 	"low_space_warning": "notify", "notify_ratio_reached": "notify",
 	"auto_download": "add", "auto_move_series": "add", "auto_move_series_external": "add",
 	"auto_rename": "rename", "auto_rename_files": "rename", "auto_rename_external": "rename",
-	"auto_replace": "replace", "replace_enabled": "replace", "auto_remove_ratio": "limits", "notify_auto_removed": "notify",
+	"auto_replace": "replace", "replace_enabled": "replace", "replace_suggest": "replace", "auto_remove_ratio": "limits", "notify_auto_removed": "notify",
 	"auto_mover": "mover",
 }
 
@@ -3382,8 +3595,7 @@ def settings_nav(markup, back=None):
 
 
 def toggle_button(setting_key, text_key, prefix=""):
-	state = "✅" if bot_settings.get(setting_key) else "❌"
-	return InlineKeyboardButton(f"{prefix}{state} {get_text(text_key)}", callback_data=build_call("toggleSetting", setting_key))
+	return option_button(f"{prefix}{get_text(text_key)}", bot_settings.get(setting_key), build_call("toggleSetting", setting_key))
 
 
 def limit_text(value, enabled):
@@ -3417,16 +3629,13 @@ def limits_row_label(settings):
 	return " · ".join(parts) if parts else get_text("LIMITS_ROW_NONE")
 
 
-def on_off(value):
-	return "✅" if value else "❌"
-
-
 def build_settings_main():
 	settings = client.get_settings()
 	markup = InlineKeyboardMarkup(row_width=1)
 
-	def row(text, call):
-		markup.add(InlineKeyboardButton(text, callback_data=call))
+	def row(text, call, on=None):
+		"""on: for what is just on or off, told by its color"""
+		markup.add(InlineKeyboardButton(text, callback_data=call) if on is None else option_button(text, on, call))
 
 	row(get_text("SETTINGS_ROW_LIMITS", limits_row_label(settings)), settings_call("limits"))
 	notices = available_notices()
@@ -3435,11 +3644,11 @@ def build_settings_main():
 	add_mode = "ADD_MODE_AUTO" if bot_settings.get("auto_download") else "ADD_MODE_ASK"
 	row(get_text("SETTINGS_ROW_ADD", get_text(add_mode)), settings_call("add"))
 	if client.supports_rename:
-		row(get_text("SETTINGS_ROW_RENAME", on_off(auto_rename_enabled())), settings_call("rename"))
-	row(get_text("SETTINGS_ROW_REPLACE", replace_row_label()), settings_call("replace"))
+		row(get_text("SETTINGS_ROW_RENAME"), settings_call("rename"), on=auto_rename_enabled())
+	row(get_text("SETTINGS_ROW_REPLACE", replace_row_label()), settings_call("replace"), on=replace_enabled())
 	row(get_text("SETTINGS_ROW_FAV_DIRS", len(bot_settings.get("favorite_dirs") or [])), build_call("favDirsMenu"))
-	row(get_text("SETTINGS_ROW_MOVER", on_off(auto_mover_enabled())), settings_call("mover"))
-	row(get_text("SETTINGS_ROW_TELEMETRY", on_off(telemetry_on())), build_call("telemetryMenu"))
+	row(get_text("SETTINGS_ROW_MOVER"), settings_call("mover"), on=auto_mover_enabled())
+	row(get_text("SETTINGS_ROW_TELEMETRY"), build_call("telemetryMenu"), on=telemetry_on())
 	settings_nav(markup, back=build_call("dashboard"))
 	lines = [get_text("SETTINGS_TITLE", settings["version"]), "",
 			get_text("SETTINGS_DEFAULT_DIR", html.escape(settings["download_dir"]))]
@@ -3479,7 +3688,7 @@ def build_settings_speed():
 		turtle = settings["alt_speed_enabled"]
 		lines += ["", get_text("SETTINGS_ALT_SPEED", get_text("ENABLED") if turtle else get_text("DISABLED"),
 							speed_text(settings["alt_speed_down"]), speed_text(settings["alt_speed_up"]))]
-		markup.add(InlineKeyboardButton(f"{on_off(turtle)} {get_text('BUTTON_TOGGLE_ALT_SPEED')}", callback_data=build_call("toggleAltSpeed")))
+		markup.add(option_button(get_text("BUTTON_TOGGLE_ALT_SPEED"), turtle, build_call("toggleAltSpeed")))
 		if turtle:
 			# The limits in force are the ones seen and changed: with the
 			# turtle on, its own. The usual ones are told, they come back with it off
@@ -3515,8 +3724,8 @@ def build_settings_turtle_limit(direction):
 	markup = InlineKeyboardMarkup()
 	per_row = 3 if len(offered) <= 3 else 2
 	for start in range(0, len(offered), per_row):
-		markup.row(*[InlineKeyboardButton(("✅ " if kbps == value else "") + limit_text(kbps, True),
-										callback_data=build_call("speedSet", "tdown" if down else "tup", kbps)) for kbps in offered[start:start + per_row]])
+		markup.row(*[option_button(limit_text(kbps, True), kbps == value, build_call("speedSet", "tdown" if down else "tup", kbps))
+					for kbps in offered[start:start + per_row]])
 	markup.row(InlineKeyboardButton(get_text("BUTTON_RATIO_CUSTOM"), callback_data=build_call("setTurtleLimit", direction)))
 	return "\n".join(lines), settings_nav(markup, back=settings_call("speed"))
 
@@ -3535,7 +3744,7 @@ def build_settings_speed_limit(direction):
 		lines.append(get_text("SETTINGS_ALT_SPEED_OVERRIDES"))
 
 	def option(text, kbps, chosen):
-		return InlineKeyboardButton(("✅ " if chosen else "") + text, callback_data=build_call("speedSet", direction, kbps))
+		return option_button(text, chosen, build_call("speedSet", direction, kbps))
 
 	known = settings[f"speed_limit_{direction}"] or saved_speed_limit(direction)
 	offered = sorted(set(SPEED_PRESETS) | ({int(known)} if known and known > 0 else set()))
@@ -3635,6 +3844,8 @@ def replace_mode_label():
 		return get_text("REPLACE_MODE_OFF")
 	if auto_replace_enabled():
 		return get_text("REPLACE_MODE_AUTO")
+	if not replace_suggest_enabled():
+		return get_text("REPLACE_MODE_NO_SUGGEST")
 	return get_text("REPLACE_MODE_ASK" if bot_settings.get("notify_completed") else "REPLACE_MODE_NONE")
 
 
@@ -3665,6 +3876,7 @@ def build_settings_replace():
 		return "\n".join(lines), settings_nav(markup)
 	if client.supports_rename:
 		lines.append(get_text("SETTINGS_AUTO_REPLACE", replace_mode_label()))
+		markup.row(toggle_button("replace_suggest", "BUTTON_SETTING_REPLACE_SUGGEST"))
 		# Without asking only goes with the automatic rename, which is what leaves the name to take
 		if auto_rename_enabled():
 			markup.row(toggle_button("auto_replace", "BUTTON_SETTING_AUTO_REPLACE"))
@@ -3674,13 +3886,12 @@ def build_settings_replace():
 	lines.append(get_text("SETTINGS_REPLACE_MIN_ON", days_text(minimum)) if minimum > 0 else get_text("SETTINGS_REPLACE_MIN_OFF"))
 
 	def option(text, days, chosen):
-		return InlineKeyboardButton(("✅ " if chosen else "") + text, callback_data=build_call("replaceMinSet", f"{days:g}"))
+		return option_button(text, chosen, build_call("replaceMinSet", f"{days:g}"))
 
 	custom = minimum > 0 and minimum not in REPLACE_MIN_PRESETS
 	markup.row(option(get_text("BUTTON_REPLACE_MIN_NONE"), 0, minimum <= 0))
 	markup.row(*[option(days_text(days), days, minimum == days) for days in REPLACE_MIN_PRESETS])
-	markup.row(InlineKeyboardButton(("✅ " if custom else "") + get_text("BUTTON_REPLACE_MIN_CUSTOM") + (f" ({days_text(minimum)})" if custom else ""),
-									callback_data=build_call("replaceMinAsk")))
+	markup.row(option_button(get_text("BUTTON_REPLACE_MIN_CUSTOM") + (f" ({days_text(minimum)})" if custom else ""), custom, build_call("replaceMinAsk")))
 	if scheduled:
 		lines += ["", get_text("SETTINGS_REPLACE_PENDING", scheduled)]
 		markup.row(InlineKeyboardButton(get_text("BUTTON_REPLACE_SCHEDULED", scheduled), callback_data=settings_call("scheduled")))
@@ -4107,15 +4318,16 @@ def mover_size_bytes(torrents):
 	return total
 
 
-def run_auto_mover(force=False, chat_id=None, thread_id=None):
+def run_auto_mover(force=False, chat_id=None, thread_id=None, message_id=None):
 	"""One pass of the mover: when there is something to move, tells it and
-	moves it in the background. Returns the MoverPlan of the pass"""
+	moves it in the background. Returns the MoverPlan of the pass. The notice
+	goes over message_id, the screen it was run from, when there is one"""
 	with _auto_mover_run_lock:
 		plan = auto_mover_plan(force)
 		if plan.outcome != "move":
 			return plan
 		with _auto_mover_lock:
-			_auto_mover_job[0] = {"count": len(plan.torrents)}
+			_auto_mover_job[0] = {"count": len(plan.torrents), "chat_id": chat_id, "message_id": message_id}
 			_mover_quiet.update({str(torrent.id): float("inf") for torrent in plan.torrents})
 	count_usage("auto_mover")
 	rule = plan.rule
@@ -4126,7 +4338,10 @@ def run_auto_mover(force=False, chat_id=None, thread_id=None):
 		f"\n{mover_listing(plan.torrents, rule)}",
 		*mover_short_text(plan),
 		get_text("MOVER_MOVING_WAIT")])
-	sent = notify(text, chat_id=chat_id, thread_id=thread_id)
+	if message_id and not _edit(chat_id, message_id, text, None)[1]:
+		sent = types.SimpleNamespace(message_id=message_id)
+	else:
+		sent = notify(text, chat_id=chat_id, thread_id=thread_id)
 	if chat_id is None:
 		chat_id, thread_id = (TELEGRAM_GROUP if TELEGRAM_GROUP else ADMIN_IDS[0]), TELEGRAM_THREAD
 	if sent:
@@ -4405,8 +4620,7 @@ def build_mover_folder(field):
 			shown = ", ".join(html.escape(truncate(sub, 30)) for sub in inside[:3]) + ("…" if len(inside) > 3 else "")
 			line += f"\n   {get_text('MOVER_PICK_INSIDE', shown)}"
 		lines.append(line)
-		label = f"{'✅' if root == current else '📁'} {truncate(root, 40)}"
-		markup.add(InlineKeyboardButton(label, callback_data=build_call("moverSet", field, get_dir_id(root))))
+		markup.add(option_button(f"📁 {truncate(root, 40)}", root == current, build_call("moverSet", field, get_dir_id(root))))
 	markup.add(InlineKeyboardButton(get_text("BUTTON_WRITE_DIR"), callback_data=build_call("moverType", field)))
 	return "\n".join(lines), settings_nav(markup, back=settings_call("mover"))
 
@@ -4496,8 +4710,8 @@ def render_settings(chat_id, message_id, screen="main"):
 	edit_message(chat_id, message_id, text, markup)
 
 
-def send_settings_menu(chat_id, thread_id=None, prefix=None, screen="main"):
-	"""Sends a settings screen as a new message, optionally preceded by a confirmation"""
+def send_settings_menu(chat_id, thread_id=None, prefix=None, screen="main", message_id=None):
+	"""A settings screen, optionally preceded by a confirmation, over message_id or as a new message"""
 	try:
 		text, markup = build_settings(screen)
 	except TorrentClientError as e:
@@ -4505,7 +4719,7 @@ def send_settings_menu(chat_id, thread_id=None, prefix=None, screen="main"):
 		markup = back_close_markup()
 	if prefix:
 		text = f"{prefix}\n\n{text}"
-	send_message(chat_id, text, reply_markup=markup, thread_id=thread_id)
+	show_screen(chat_id, message_id, text, markup, thread_id=thread_id)
 
 
 # ---------------------------------------------------------------------------
@@ -4644,8 +4858,7 @@ def build_telemetry_settings():
 	elif forced:
 		lines += ["", get_text("TELEMETRY_FORCED_ENV", forced)]
 	else:
-		state = "✅" if bot_settings.get("telemetry") else "❌"
-		markup.add(InlineKeyboardButton(f"{state} {get_text('BUTTON_TELEMETRY_TOGGLE')}", callback_data=build_call("toggleTelemetry")))
+		markup.add(option_button(get_text("BUTTON_TELEMETRY_TOGGLE"), bot_settings.get("telemetry"), build_call("toggleTelemetry")))
 	markup.add(InlineKeyboardButton(get_text("BUTTON_TELEMETRY_SHOW"), callback_data=build_call("telemetryShow")))
 	markup.row(
 		InlineKeyboardButton(get_text("BUTTON_BACK"), callback_data=build_call("settings")),
@@ -4681,7 +4894,7 @@ def build_favorite_dirs_menu():
 	markup = InlineKeyboardMarkup(row_width=1)
 	for directory in favorites:
 		label = directory if len(directory) <= MAX_NAME_LENGTH_IN_BUTTON else "…" + directory[-MAX_NAME_LENGTH_IN_BUTTON:]
-		markup.add(InlineKeyboardButton(f"🗑 {label}", callback_data=build_call("favDirDel", get_dir_id(directory))))
+		markup.add(InlineKeyboardButton(f"🗑 {label}", callback_data=build_call("favDirDel", get_dir_id(directory)), style=STYLE_DELETE))
 	markup.add(InlineKeyboardButton(get_text("BUTTON_FAV_DIR_ADD"), callback_data=build_call("favDirAdd")))
 	markup.row(
 		InlineKeyboardButton(get_text("BUTTON_BACK"), callback_data=build_call("settings")),
@@ -4782,10 +4995,7 @@ def ask_download_dir(chat_id, pending_id, name, thread_id=None, message_id=None,
 	hint = series_hint(series_name, suggested)
 	if hint:
 		text = f"{text}\n\n{hint}"
-	if message_id:
-		edit_message(chat_id, message_id, text, markup)
-	else:
-		send_message(chat_id, text, reply_markup=markup, thread_id=thread_id)
+	show_screen(chat_id, message_id, text, markup, thread_id=thread_id)
 
 
 def ask_add_category(chat_id, pending_id, name, thread_id=None, message_id=None, cat_page=0):
@@ -4803,17 +5013,14 @@ def ask_add_category(chat_id, pending_id, name, thread_id=None, message_id=None,
 					callback_data=build_call("addDirPage", pending_id, 0))],
 		page_parts=("addCatPage", pending_id),
 		page=cat_page,
-		lead_rows=[InlineKeyboardButton(f"✨ {truncate_dir(directory)}", callback_data=build_call("addTo", pending_id, get_dir_id(directory)))
+		lead_rows=[InlineKeyboardButton(f"✨ {truncate_dir(directory)}", callback_data=build_call("addTo", pending_id, get_dir_id(directory)), style=STYLE_SUGGESTED)
 				for directory in suggested],
 	)
 	text = get_text("ADD_ASK_CATEGORY", html.escape(name))
 	hint = series_hint(series_name, suggested)
 	if hint:
 		text = f"{text}\n\n{hint}"
-	if message_id:
-		edit_message(chat_id, message_id, text, markup)
-	else:
-		send_message(chat_id, text, reply_markup=markup, thread_id=thread_id)
+	show_screen(chat_id, message_id, text, markup, thread_id=thread_id)
 
 
 def name_key(name):
@@ -4925,9 +5132,10 @@ def deferred_auto_rename(torrent_id, original_name, chat_id=None, thread_id=None
 	notify(get_text("NOTIFY_AUTO_RENAME_GAVE_UP", html.escape(original_name)), chat_id, thread_id)
 
 
-def auto_rename_lines(torrent):
+def auto_rename_lines(torrent, asked=False):
 	"""Auto-renames a torrent whose metadata is already known and returns the
-	lines that tell what was done"""
+	lines that tell what was done. asked: the message already asks what to do
+	with the torrent that has its name"""
 	lines = []
 	try:
 		# The contents go first, see auto_rename_torrent_files
@@ -4935,7 +5143,7 @@ def auto_rename_lines(torrent):
 		renamed, duplicate = auto_rename_torrent(torrent)
 		if renamed:
 			lines.append(get_text("ADD_AUTO_RENAMED", html.escape(renamed)))
-		if duplicate:
+		if duplicate and not asked:
 			lines.append(replace_hint(duplicate) or get_text("ADD_AUTO_RENAME_DUPLICATE", html.escape(duplicate)))
 		if files_renamed:
 			lines.append(files_renamed)
@@ -4957,6 +5165,12 @@ def replace_enabled():
 	return bool(bot_settings.get("replace_enabled"))
 
 
+def replace_suggest_enabled():
+	"""Whether the bot offers a replacement nobody asked for. Off, there is
+	still the one done by hand and the automatic one"""
+	return replace_enabled() and bool(bot_settings.get("replace_suggest"))
+
+
 def auto_replace_enabled():
 	return replace_enabled() and auto_rename_enabled() and bool(bot_settings.get("auto_replace"))
 
@@ -4972,7 +5186,7 @@ def replace_hint(name):
 	if auto_replace_enabled():
 		minimum = replace_min_days()
 		return get_text("REPLACE_HINT_AUTO_MIN", name, days_text(minimum)) if minimum > 0 else get_text("REPLACE_HINT_AUTO", name)
-	if bot_settings.get("notify_completed"):
+	if replace_suggest_enabled() and bot_settings.get("notify_completed"):
 		return get_text("REPLACE_HINT_ASK", name)
 	return None
 
@@ -5191,7 +5405,7 @@ def replace_targets(torrent):
 		return None, []
 	# A torrent that leaves files out is not a whole copy of anything: done
 	# with a few episodes of a pack, it would delete the complete one before it
-	if any(priority == FILE_SKIP for priority in torrent.file_priorities.values()):
+	if leaves_files_out(torrent):
 		return None, []
 	videos = video_count(torrent)
 	# Nor does it replace one with more videos than it brings, whatever the
@@ -5502,13 +5716,19 @@ def replace_name(torrent, old_names):
 	return suggested if any(name_key(name) == name_key(suggested) for name in old_names) else None
 
 
+def leaves_files_out(torrent):
+	return any(priority == FILE_SKIP for priority in torrent.file_priorities.values())
+
+
 def schedule_replace(torrent, previous, suggested=None):
 	"""Writes down that torrent replaces previous when their time comes.
 	Returns the entry, None when it cannot be: one of them is already to be
 	replaced by another, or is to end up replacing torrent"""
 	added = {str(t.id): added_timestamp(t.added_date) for t in [torrent] + list(previous)}
-	entry = pending_replaces.schedule(torrent.id, torrent.name, [(t.id, t.name) for t in previous], name=suggested, added=added)
+	entry = pending_replaces.schedule(torrent.id, torrent.name, [(t.id, t.name) for t in previous], name=suggested, added=added,
+									whole=not leaves_files_out(torrent))
 	if entry is not None:
+		close_add_question(torrent.id)
 		count_usage("replace_scheduled")
 		_pending_failed.discard(str(torrent.id))
 		_pending_recheck.pop(str(torrent.id), None)
@@ -5570,6 +5790,10 @@ def run_pending_replace(new_id, entry):
 		return None
 	if files_unknown(torrent) or any(files_unknown(old) for old in olds):
 		return None  # Whether they share data cannot be told yet
+	if entry["whole"] and leaves_files_out(torrent):
+		# It was a whole copy when it was accepted and it is not any more
+		pending_replaces.cancel(new_id)
+		return get_text("REPLACE_CANCELLED_PARTIAL", names_text([old.name for old in olds]))
 	if any(share_data(torrent, old) for old in olds):
 		# Deleting its data would delete this download too
 		pending_replaces.cancel(new_id)
@@ -5759,15 +5983,36 @@ def cancel_pending_of(torrent_id, side=None):
 	from the new one, and only its part from an old one. side tells which when
 	it is in two, "new" for the one where it replaces and "old" for the one
 	where it is replaced"""
-	if side != "old" and pending_replaces.cancel(torrent_id) is not None:
-		return True
+	if side != "old":
+		entry = pending_replaces.cancel(torrent_id)
+		if entry is not None:
+			# Not asked again when it finishes
+			pending_replaces.decline(torrent_id, entry["added"].get(str(torrent_id)) or 0)
+			return True
 	if side == "new":
 		return False
 	found = pending_replaces.replaced_by(torrent_id)
 	if found is None:
 		return False
-	pending_replaces.drop_old(found[0], torrent_id)
+	new_id, entry = found
+	if pending_replaces.drop_old(new_id, torrent_id) is None:
+		pending_replaces.decline(new_id, entry["added"].get(str(new_id)) or 0)  # It was the only one: the same as from the new one
 	return True
+
+
+def forget_replaces_before(torrent):
+	"""A torrent removed and added again is not the one its scheduled
+	replacements were about: those go, but not one accepted since"""
+	torrent_id, added = str(torrent.id), added_timestamp(torrent.added_date)
+
+	def about_another(entry):
+		return abs((entry["added"].get(torrent_id) or 0) - added) > ADDED_AGAIN_SECONDS
+
+	entry, found = pending_replaces.get(torrent_id), pending_replaces.replaced_by(torrent_id)
+	if entry is not None and about_another(entry):
+		pending_replaces.cancel(torrent_id)
+	if found is not None and about_another(found[1]):
+		pending_replaces.drop_old(found[0], torrent_id)
 
 
 # Replacing by hand: from the screen of a torrent, the one it replaces is
@@ -5939,8 +6184,8 @@ def build_replace_pick_confirm(ctx_id, index):
 		lines.append(get_text("REPLACE_PICK_KEEPS", html.escape(torrent.name)))
 	lines.append(replace_chain_notes(torrent, [old]))
 	markup = InlineKeyboardMarkup(row_width=1)
-	markup.add(InlineKeyboardButton(get_text("BUTTON_REPLACE_CONFIRM"), callback_data=build_call("rpOk", ctx_id, index)))
-	markup.add(InlineKeyboardButton(get_text("BUTTON_CANCEL"), callback_data=back))
+	markup.add(InlineKeyboardButton(get_text("BUTTON_REPLACE_CONFIRM"), callback_data=build_call("rpOk", ctx_id, index), style=STYLE_ON))
+	markup.row(*back_close_row(back))
 	return "\n".join(lines).rstrip(), markup
 
 
@@ -5986,8 +6231,7 @@ def show_replace(chat_id, message_id, torrent_id, confirm):
 	elif not confirm:
 		edit_message(chat_id, message_id, *replace_offer(torrent, suggested, previous))
 	else:
-		items = "\n".join(get_text("REPLACE_ITEM", html.escape(t.name), html.escape(t.download_dir or ""), sizeof_fmt(t.total_size))
-						for t in previous)
+		items = replace_items(previous)
 		if suggested == torrent.name:
 			text = get_text("REPLACE_CONFIRM_KEEPS", items, html.escape(torrent.name), size_and_dir(torrent))
 		else:
@@ -5998,8 +6242,8 @@ def show_replace(chat_id, message_id, torrent_id, confirm):
 			text += f"\n\n{get_text('REPLACE_CONFIRM_LATER', replace_when(torrent, previous)[0])}\n{replace_later_hint(torrent, previous)}"
 		replace_ctx = new_action_context("r", torrent_id=str(torrent.id), previous=[str(t.id) for t in previous])
 		markup = InlineKeyboardMarkup(row_width=1)
-		markup.add(InlineKeyboardButton(get_text("BUTTON_REPLACE_CONFIRM"), callback_data=build_call("replaceOk", replace_ctx)))
-		markup.add(InlineKeyboardButton(get_text("BUTTON_CANCEL"), callback_data=build_call("replaceNo", torrent.id)))
+		markup.add(InlineKeyboardButton(get_text("BUTTON_REPLACE_CONFIRM"), callback_data=build_call("replaceOk", replace_ctx), style=STYLE_ON))
+		markup.row(*back_close_row(build_call("replaceNo", torrent.id)))
 		edit_message(chat_id, message_id, text, markup)
 
 
@@ -6042,9 +6286,157 @@ def replace_offer(torrent, suggested, previous=None):
 		offer = get_text("REPLACE_OFFER", html.escape(suggested))
 	text = f"{completed_text(torrent)}\n{offer}"
 	markup = InlineKeyboardMarkup()
-	markup.row(InlineKeyboardButton(get_text("BUTTON_REPLACE"), callback_data=build_call("replace", torrent.id)),
+	markup.row(InlineKeyboardButton(get_text("BUTTON_REPLACE"), callback_data=build_call("replace", torrent.id), style=STYLE_SUGGESTED),
 			InlineKeyboardButton(get_text("BUTTON_REPLACE_SKIP"), callback_data=build_call("replaceSkip", torrent.id)))
 	return text, markup
+
+
+def replace_items(torrents):
+	"""What a replacement would delete, one by one"""
+	return "\n".join(get_text("REPLACE_ITEM", html.escape(t.name), html.escape(t.download_dir or ""), sizeof_fmt(t.total_size)) for t in torrents)
+
+
+def add_replace_offer(torrent):
+	"""The block of an add message that offers to replace what the torrent is
+	a new copy of, with its buttons: (text, markup), or (None, None). Nothing
+	is deleted on accepting, the replacement is scheduled for when it has
+	downloaded. A magnet has no files yet to compare: it is asked on completion"""
+	if not replace_suggest_enabled() or torrent_done(torrent) or pending_replaces.get(torrent.id) is not None:
+		return None, None
+	try:
+		suggested, previous = replace_targets(torrent)
+		if not previous or (auto_replace_enabled() and replace_by_name(previous, suggested)):
+			return None, None  # Done on its own when it finishes, and told so
+		when = replace_when(torrent, previous)[0]
+	except TorrentClientError as e:
+		warning(f"Cannot look for what {torrent.name} would replace: {e}")
+		return None, None
+	count_usage("add_replace_offer")
+	_closed_add_questions.discard(str(torrent.id))
+	ctx_id = new_action_context("r", torrent_id=str(torrent.id), previous=[str(t.id) for t in previous])
+	markup = InlineKeyboardMarkup()
+	markup.row(InlineKeyboardButton(get_text("BUTTON_REPLACE"), callback_data=build_call("addRep", ctx_id, torrent.id), style=STYLE_SUGGESTED),
+			InlineKeyboardButton(get_text("BUTTON_REPLACE_SKIP"), callback_data=build_call("addRepNo", torrent.id)))
+	return get_text("ADD_REPLACE_OFFER", replace_items(previous), when), markup
+
+
+# An add message whose question about replacing is open is remembered (see
+# pending_replaces.ask), to take the question out of it once it is settled or
+# asked somewhere else: there is only one place to answer it at a time
+_closed_add_questions = set()  # Torrents whose question was closed, for a message painted late
+
+
+def add_question_of(markup):
+	"""The torrent an add message asks about, from its buttons, or None"""
+	for row in getattr(markup, "keyboard", None) or []:
+		for button in row:
+			parts = (button.callback_data or "").split("|")
+			if parts[0] == "addRepNo":
+				return parts[1]
+	return None
+
+
+def without_closed_question(text, markup):
+	"""A message that was being worked on (the move of its series folder)
+	while its question was closed is not painted with it again"""
+	torrent_id = add_question_of(markup)
+	if torrent_id not in _closed_add_questions:
+		return text, markup
+	return with_replace_block(text, settled_answer(torrent_id)), only_buttons(markup, SERIES_COMMANDS)
+
+
+def remember_add_question(chat_id, message_id, text, markup):
+	torrent_id = add_question_of(markup)
+	if torrent_id is not None:
+		rest = only_buttons(markup, SERIES_COMMANDS)
+		pending_replaces.ask(torrent_id, chat_id, message_id, text,
+							[[[b.text, b.callback_data, b.style] for b in row] for row in rest.keyboard] if rest else [])
+
+
+def close_add_question(torrent_id):
+	"""Takes the question about replacing out of the add message of a torrent,
+	with its buttons. Nothing when it has none open"""
+	_closed_add_questions.add(str(torrent_id))
+	question = pending_replaces.take_question(torrent_id)
+	if question is None:
+		return
+	rows = [[InlineKeyboardButton(text, callback_data=data, style=style) for text, data, style in row] for row in question["buttons"]]
+	edit_message(question["chat"], question["message"], with_replace_block(question["text"], None), InlineKeyboardMarkup(keyboard=rows) if rows else None)
+
+
+def with_replace_block(message_html, text):
+	"""The add message with its question about replacing changed for text, or
+	taken out without one"""
+	mark = get_text("ADD_REPLACE_OFFER").split("$", 1)[0].strip()
+	blocks = (message_html or "").split("\n\n")
+	if any(block.startswith(mark) for block in blocks):
+		blocks = [text if block.startswith(mark) else block for block in blocks]
+	else:
+		blocks.append(text)
+	return "\n\n".join(block for block in blocks if block)
+
+
+def keep_both(torrent):
+	"""The torrent replaces nothing: neither what was scheduled, wherever it
+	was accepted, nor asked again"""
+	pending_replaces.cancel(torrent.id)
+	pending_replaces.decline(torrent.id, added_timestamp(torrent.added_date))
+
+
+def settled_answer(torrent_id):
+	"""What became of a question that is no longer open, or None when there is
+	nothing to tell in its place"""
+	try:
+		torrent, entry = client.get_torrent(torrent_id), pending_replaces.get(torrent_id)
+		if torrent is None:
+			return None
+		if entry is not None:
+			olds = [old for old in (client.get_torrent(old_id) for old_id in entry["old"]) if old is not None]
+			return replace_scheduled_text(torrent, olds, entry) if olds else None
+		return get_text("ADD_REPLACE_KEPT") if pending_replaces.is_declined(torrent.id, added_timestamp(torrent.added_date)) else None
+	except TorrentClientError as e:
+		debug(f"Cannot tell what became of the question about {torrent_id}: {e}")
+		return None
+
+
+def answer_add_replace(chat_id, message_id, command, args, message_html, kept):
+	"""The answer to the question of an add message. kept are the buttons of
+	the other question it may have"""
+	def tell(text, markup=kept):
+		edit_message(chat_id, message_id, with_replace_block(message_html, text), markup)
+
+	torrent_id = args[-1]
+	if pending_replaces.take_question(torrent_id, chat_id, message_id) is None:
+		# Already answered or asked somewhere else (a second tap, a message left
+		# from before): nothing is decided here, it shows what was
+		tell(settled_answer(torrent_id))
+		return
+	_closed_add_questions.add(str(torrent_id))
+	torrent = client.get_torrent(torrent_id)
+	if torrent is None:
+		tell(get_text("TORRENT_NOT_FOUND"))
+		return
+	if command == "addRepNo":
+		keep_both(torrent)
+		tell(get_text("ADD_REPLACE_KEPT"))
+		return
+	if pending_replaces.get(torrent.id) is None and torrent_done(torrent) and not bot_settings.get("notify_completed"):
+		# It finished meanwhile and no notice told it, so it would be deleted
+		# now: confirmed first. With the notice on, the question only stays open
+		# until the next poll, which does what was asked and tells it
+		show_replace(chat_id, message_id, torrent.id, confirm=True)
+		return
+	ctx = get_action_context(args[0], "r")
+	suggested, previous = replace_targets(torrent)
+	if ctx is None:
+		# Expired or from before a restart, what it listed is not known: asked again, listed now
+		text, markup = add_replace_offer(torrent)
+		if text and kept:
+			markup.keyboard.extend(kept.keyboard)
+		tell(text or get_text("REPLACE_NOTHING"), markup or kept)
+		return
+	previous = [t for t in previous if str(t.id) in ctx["previous"]]
+	tell(schedule_and_tell(torrent, previous, suggested) if previous else get_text("REPLACE_NOTHING"))
 
 
 def completed_pending_text(torrent, entry):
@@ -6086,7 +6478,13 @@ def handle_completed(torrent):
 		elif notify_on:
 			notify(text)
 		return
-	suggested, previous = replace_targets(torrent) if notify_on or auto_replace_enabled() else (None, [])
+	# Said no when it was added, or called off since: not asked again
+	declined = pending_replaces.is_declined(torrent.id, added_timestamp(torrent.added_date))
+	offers = notify_on and replace_suggest_enabled()
+	suggested, previous = replace_targets(torrent) if not declined and (offers or auto_replace_enabled()) else (None, [])
+	if notify_on or auto_replace_enabled():
+		# Asked again here, or settled: two open questions about the same could get two answers
+		close_add_question(torrent.id)
 	if previous and auto_replace_enabled() and replace_by_name(previous, suggested):
 		count_usage("auto_replace")
 		# Told even with the notice off: data was deleted, or is going to be
@@ -6097,7 +6495,7 @@ def handle_completed(torrent):
 			notify(f"{text}\n\n{replace_previous(torrent.id, only=[str(t.id) for t in previous])}")
 		else:
 			notify(f"{text}\n\n{schedule_and_tell(torrent, previous, suggested)}")
-	elif previous and notify_on:
+	elif previous and offers:
 		offer_text, markup = replace_offer(torrent, suggested, previous)
 		notify(offer_text, reply_markup=markup)
 	elif notify_on:
@@ -6332,9 +6730,11 @@ def added_message(torrent, chat_id=None, thread_id=None, download_dir=None, cate
 		lines.append(get_text("ADD_OK_SIZE", sizeof_fmt(torrent.total_size)))
 	if category:
 		lines.append(get_text("ADD_OK_CATEGORY", html.escape(category)))
+	# Looked for before the rename, which may give the torrent its new name
+	offer, offer_markup = add_replace_offer(torrent)
 	if auto_rename_enabled():
 		if torrent.files:
-			lines.extend(auto_rename_lines(torrent))
+			lines.extend(auto_rename_lines(torrent, asked=offer is not None))
 		else:
 			lines.append(get_text("ADD_AUTO_RENAME_PENDING"))
 			threading.Thread(target=deferred_auto_rename, args=(torrent.id, torrent.name, chat_id, thread_id), daemon=True).start()
@@ -6348,7 +6748,13 @@ def added_message(torrent, chat_id=None, thread_id=None, download_dir=None, cate
 	elif automatic:
 		block, markup = series_suggestion(torrent, download_dir)
 	text = "\n".join(lines)
+	if offer:
+		text = f"{text}\n\n{offer}"
+		if markup:
+			offer_markup.keyboard.extend(markup.keyboard)
+		markup = offer_markup
 	if block:
+		# The last one: its buttons cut the message from it on
 		text = f"{text}\n\n{block}"
 	return text, markup
 
@@ -6922,13 +7328,13 @@ def render_mass_confirm(chat_id, message_id, action, filter_key, dir_page=0):
 	markup = InlineKeyboardMarkup(row_width=1)
 	if action == "resume":
 		text = get_text("MASS_CONFIRM_RESUME", count)
-		markup.add(InlineKeyboardButton(get_text("BUTTON_CONFIRM"), callback_data=build_call("confirmMass", "resume", mass_ctx, "-")))
+		markup.add(InlineKeyboardButton(get_text("BUTTON_CONFIRM"), callback_data=build_call("confirmMass", "resume", mass_ctx, "-"), style=STYLE_ON))
 	elif action == "pause":
 		text = get_text("MASS_CONFIRM_PAUSE", count)
-		markup.add(InlineKeyboardButton(get_text("BUTTON_CONFIRM"), callback_data=build_call("confirmMass", "pause", mass_ctx, "-")))
+		markup.add(InlineKeyboardButton(get_text("BUTTON_CONFIRM"), callback_data=build_call("confirmMass", "pause", mass_ctx, "-"), style=STYLE_ON))
 	elif action == "verify" and client.supports_verify:
 		text = get_text("MASS_CONFIRM_VERIFY", count)
-		markup.add(InlineKeyboardButton(get_text("BUTTON_CONFIRM"), callback_data=build_call("confirmMass", "verify", mass_ctx, "-")))
+		markup.add(InlineKeyboardButton(get_text("BUTTON_CONFIRM"), callback_data=build_call("confirmMass", "verify", mass_ctx, "-"), style=STYLE_ON))
 	elif action == "reannounce" and client.supports_reannounce:
 		# Only the active ones are counted. The trackers of the listing are not
 		# looked at: qBittorrent names there only a tracker that is answering,
@@ -6941,11 +7347,11 @@ def render_mass_confirm(chat_id, message_id, action, filter_key, dir_page=0):
 		text = get_text("MASS_CONFIRM_REANNOUNCE", len(announcing))
 		if len(announcing) < count:
 			text += "\n" + get_text("MASS_REANNOUNCE_SKIPPED", count - len(announcing))
-		markup.add(InlineKeyboardButton(get_text("BUTTON_CONFIRM"), callback_data=build_call("confirmMass", "reannounce", mass_ctx, "-")))
+		markup.add(InlineKeyboardButton(get_text("BUTTON_CONFIRM"), callback_data=build_call("confirmMass", "reannounce", mass_ctx, "-"), style=STYLE_ON))
 	elif action == "delete":
 		text = get_text("MASS_CONFIRM_DELETE", count)
-		markup.add(InlineKeyboardButton(get_text("BUTTON_DELETE_KEEP_DATA"), callback_data=build_call("confirmMass", "delete", mass_ctx, "0")))
-		markup.add(InlineKeyboardButton(get_text("BUTTON_DELETE_WITH_DATA"), callback_data=build_call("confirmMass", "delete", mass_ctx, "1")))
+		markup.add(InlineKeyboardButton(get_text("BUTTON_DELETE_KEEP_DATA"), callback_data=build_call("confirmMass", "delete", mass_ctx, "0"), style=STYLE_DELETE))
+		markup.add(InlineKeyboardButton(get_text("BUTTON_DELETE_WITH_DATA"), callback_data=build_call("confirmMass", "delete", mass_ctx, "1"), style=STYLE_DELETE))
 	elif action == "ratio":
 		text, markup = build_mass_limits(mass_ctx, filter_key, count)
 		edit_message(chat_id, message_id, text, markup)
@@ -6975,7 +7381,7 @@ def render_mass_confirm(chat_id, message_id, action, filter_key, dir_page=0):
 	else:
 		return
 	if action not in ("move", "cat"):
-		markup.add(InlineKeyboardButton(get_text("BUTTON_CANCEL"), callback_data=back_call))
+		markup.row(*back_close_row(back_call))
 	edit_message(chat_id, message_id, text, markup)
 
 
@@ -7116,21 +7522,53 @@ def pop_pending_input(chat_id, user_id, thread_id=None, any_thread=False):
 			return None
 		if not any_thread and pending.get("thread") != normalize_thread(thread_id):
 			return None
+		_close_question(chat_id, pending)
 		return pending_inputs.pop((chat_id, user_id))
 
 
-def expire_pending_input(chat_id, user_id):
+# Messages whose question is over: (chat, message) -> when. Its cancel button
+# is still there until what comes next is painted, and a tap on it is nothing
+_closed_questions = {}
+CLOSED_QUESTION_TTL = 120
+
+
+def _close_question(chat_id, pending):
+	"""With _contexts_lock taken"""
+	now = time.time()
+	for key in [key for key, closed in _closed_questions.items() if now - closed > CLOSED_QUESTION_TTL]:
+		del _closed_questions[key]
+	_closed_questions[(chat_id, pending.get("prompt_message_id"))] = now
+
+
+def is_question_closed(chat_id, message_id):
+	with _contexts_lock:
+		return time.time() - _closed_questions.get((chat_id, message_id), 0) <= CLOSED_QUESTION_TTL
+
+
+def holds_question(chat_id, message_id):
+	"""Whether that message is showing a question that waits for its answer"""
+	with _contexts_lock:
+		return any(key[0] == chat_id and pending.get("prompt_message_id") == message_id
+				for key, pending in pending_inputs.items()) if message_id else False
+
+
+def expire_pending_input(chat_id, user_id, bring_back=False):
 	"""Takes out the question asked to this user when it is older than
 	INPUT_TTL, and returns it. Its prompt goes, and a torrent that was waiting
-	for a typed folder gets its folder choice back (see back_to_add_dir)"""
+	for a typed folder gets its folder choice back (see back_to_add_dir).
+	bring_back: so does the screen of any other question, for a late answer"""
 	with _contexts_lock:
 		pending = pending_inputs.get((chat_id, user_id))
 		if pending is None or time.time() - pending.get("ts", 0) <= INPUT_TTL:
 			return None
 		del pending_inputs[(chat_id, user_id)]
-	if pending.get("prompt_message_id"):
-		delete_message(chat_id, pending["prompt_message_id"])
-	pending["restored"] = back_to_add_dir(chat_id, pending)
+	prompt_message_id = pending.get("prompt_message_id")
+	pending["restored"] = back_to_add_dir(chat_id, pending, message_id=prompt_message_id)
+	if prompt_message_id and not pending["restored"]:
+		if bring_back:
+			cancel_question(chat_id, user_id, prompt_message_id, pending, thread_id=pending.get("thread"))
+		else:
+			delete_message(chat_id, prompt_message_id)
 	return pending
 
 
@@ -7150,25 +7588,52 @@ def back_to_add_dir(chat_id, pending, message_id=None):
 	return True
 
 
-def drop_pending_input(chat_id, user_id):
+def drop_pending_input(chat_id, user_id, pressed_message_id=None):
 	"""The user did something else (a button, a command, a file): the question
-	is abandoned, and its prompt goes with it"""
+	is abandoned, and its prompt goes with it. Not when the button was on that
+	same message, which is about to show something else"""
 	pending = pop_pending_input(chat_id, user_id, any_thread=True)
-	if pending and pending.get("prompt_message_id"):
-		delete_message(chat_id, pending["prompt_message_id"])
-	back_to_add_dir(chat_id, pending)
+	prompt_message_id = (pending or {}).get("prompt_message_id")
+	if prompt_message_id and prompt_message_id == pressed_message_id:
+		return pending
+	if not back_to_add_dir(chat_id, pending, message_id=prompt_message_id) and prompt_message_id:
+		delete_message(chat_id, prompt_message_id)
 	return pending
 
 
-def send_limits_screen(chat_id, thread_id, pending, done, back_markup):
+def take_question(chat_id, message_id):
+	"""The question asked in that message, taken out, whoever it was asked to
+	and however long ago. None when there is none, as after a restart"""
+	with _contexts_lock:
+		for key, pending in list(pending_inputs.items()):
+			if key[0] == chat_id and pending.get("prompt_message_id") == message_id:
+				_close_question(chat_id, pending)
+				return pending_inputs.pop(key)
+	return None
+
+
+def cancel_question(chat_id, user_id, message_id, pending, thread_id=None):
+	"""Back to what there was before the question, in its same message: the
+	screen it took the place of, or nothing when a command asked it. Returns
+	whether there is a screen again"""
+	if back_to_add_dir(chat_id, pending, message_id=message_id):
+		return True
+	if pending and not pending.get("replaced"):
+		delete_message(chat_id, message_id)
+		return False
+	dispatch_callback(chat_id, message_id, user_id, (pending or {}).get("back_call") or build_call("dashboard"), thread_id=thread_id)
+	return True
+
+
+def send_limits_screen(chat_id, thread_id, pending, done, back_markup, message_id=None):
 	"""After a typed limit: back on the limits screen, as when a preset is
 	pressed, with the confirmation on top and the value read back from the manager"""
 	torrent = client.get_torrent(pending["torrent_id"])
 	if torrent is None:
-		send_message(chat_id, done, reply_markup=back_markup, thread_id=thread_id)
+		show_screen(chat_id, message_id, done, back_markup, thread_id=thread_id)
 		return
 	text, markup = build_ratio_screen(torrent, pending["filter_key"], pending["page"])
-	send_message(chat_id, f"{done}\n\n{text}", reply_markup=markup, thread_id=thread_id)
+	show_screen(chat_id, message_id, f"{done}\n\n{text}", markup, thread_id=thread_id)
 
 
 def handle_pending_input(message, pending):
@@ -7177,31 +7642,27 @@ def handle_pending_input(message, pending):
 	text = message.text.strip()
 	action = pending["action"]
 
-	prompt_message_id = pending.get("prompt_message_id")
-	if prompt_message_id:
-		delete_message(chat_id, prompt_message_id)
+	# The answer goes, and the question becomes what comes next
+	message_id = pending.get("prompt_message_id")
 	delete_message(chat_id, message.message_id)
+	back_markup = back_close_markup(pending.get("back_call"))
 
-	# The paginated message is still on screen, so a "back" button here would duplicate it
-	back_markup = close_markup() if action == "gotoPage" else back_close_markup(pending.get("back_call"))
+	def answer(answer_text, markup=back_markup):
+		return show_screen(chat_id, message_id, answer_text, markup, thread_id=thread_id)
 
-	# '/cancel@Bot' is how a group sends the command
+	# The button cancels, and so do the words: '/cancel@Bot' is how a group sends the command
 	if not text or text.lower() in ("cancel", "cancelar") or re.fullmatch(r'/cancel(?:@\w+)?', text, re.IGNORECASE):
-		if back_to_add_dir(chat_id, pending):
-			return
-		# Told in passing, and straight back to the screen the question took
-		# the place of: there is nothing else to do after cancelling
-		send_notice(chat_id, get_text("INPUT_CANCELLED"), thread_id=thread_id)
-		if pending.get("replaced"):
-			screen = send_message(chat_id, "⏳", thread_id=thread_id)
-			if screen:
-				dispatch_callback(chat_id, screen.message_id, message.from_user.id,
-								pending.get("back_call") or build_call("dashboard"), thread_id=thread_id)
+		if not cancel_question(chat_id, message.from_user.id, message_id, pending, thread_id=thread_id):
+			send_notice(chat_id, get_text("INPUT_CANCELLED"), thread_id=thread_id)
 		return
+	# Taken: a slow manager can keep what comes next waiting, and meanwhile
+	# the question has nothing left to ask nor to cancel
+	stop_live_view(chat_id, message_id, thread_id)
+	message_id = show_screen(chat_id, message_id, "⏳", thread_id=thread_id)
 
 	if action == "search":
 		ctx_id = new_search_context(text)
-		render_list(chat_id, None, f"q{ctx_id}", 0, thread_id=thread_id)
+		render_list(chat_id, message_id, f"q{ctx_id}", 0, thread_id=thread_id)
 	elif action == "gotoPage":
 		pages = pending["pages"]
 		try:
@@ -7209,17 +7670,17 @@ def handle_pending_input(message, pending):
 		except ValueError:
 			number = 0
 		if number < 1 or number > pages:
-			send_message(chat_id, get_text("GOTO_PAGE_INVALID", pages), reply_markup=back_markup, thread_id=thread_id)
+			answer(get_text("GOTO_PAGE_INVALID", pages))
 			return
 		# In the topic of the message: the screen it repaints is live there
-		dispatch_callback(chat_id, pending["target_message_id"], message.from_user.id, f"{pending['base']}|{number - 1}",
+		dispatch_callback(chat_id, message_id, message.from_user.id, f"{pending['base']}|{number - 1}",
 						thread_id=thread_id)
 	elif action == "rename":
 		if "/" in text:
 			# A torrent name is its folder or its file: a slash would move it
 			torrent = client.get_torrent(pending["torrent_id"])
 			key = "FOLDER_RENAME_INVALID" if torrent and torrent_is_folder(torrent) else "FILE_RENAME_INVALID"
-			send_message(chat_id, get_text(key), reply_markup=back_markup, thread_id=thread_id)
+			answer(get_text(key))
 			return
 		try:
 			# The check and the rename go together, see auto_rename_torrent
@@ -7229,17 +7690,17 @@ def handle_pending_input(message, pending):
 					torrent = client.get_torrent(pending["torrent_id"])
 					client.rename_torrent(pending["torrent_id"], text)
 			if duplicate:
-				send_message(chat_id, get_text("RENAME_DUPLICATE", html.escape(text)), reply_markup=back_markup, thread_id=thread_id)
+				answer(get_text("RENAME_DUPLICATE", html.escape(text)))
 				return
 			key = rename_key(torrent, "RENAME_OK") if torrent else "RENAME_OK"
-			send_message(chat_id, get_text(key, html.escape(text)), reply_markup=back_markup, thread_id=thread_id)
+			answer(get_text(key, html.escape(text)))
 		except TorrentClientError as e:
-			send_message(chat_id, get_text("ERROR_GENERIC", html.escape(str(e))), reply_markup=back_markup, thread_id=thread_id)
+			answer(get_text("ERROR_GENERIC", html.escape(str(e))))
 	elif action == "renameFile":
 		torrent_id = pending["torrent_id"]
 		file_path = pending["file_path"]
 		if "/" in text:
-			send_message(chat_id, get_text("FILE_RENAME_INVALID"), reply_markup=back_markup, thread_id=thread_id)
+			answer(get_text("FILE_RENAME_INVALID"))
 			return
 		try:
 			torrent = client.get_torrent(torrent_id)
@@ -7250,7 +7711,7 @@ def handle_pending_input(message, pending):
 				taken = {file_basename(p) for p in torrent_folders(torrent)[1:] + [p for p, _, _ in torrent.files]
 						if file_folder(p) == file_folder(file_path) and p != file_path}
 				if text in taken:
-					send_message(chat_id, get_text("FILE_RENAME_DUPLICATE", html.escape(text)), reply_markup=back_markup, thread_id=thread_id)
+					answer(get_text("FILE_RENAME_DUPLICATE", html.escape(text)))
 					return
 				taken.add(text)
 				for path, companion in subtitle_renames(torrent, file_path, text) if is_video_file(file_path) else []:
@@ -7264,52 +7725,52 @@ def handle_pending_input(message, pending):
 				# Back to the file under its new name, wherever the rename put it in the list
 				back_markup = back_close_markup(renamed_file_call(*pending["file_nav"], torrent_id, file_path, text))
 			if errors:
-				send_message(chat_id, get_text("FILES_RENAME_PARTIAL", done, len(errors), html.escape(errors[0])), reply_markup=back_markup, thread_id=thread_id)
+				answer(get_text("FILES_RENAME_PARTIAL", done, len(errors), html.escape(errors[0])))
 			else:
-				send_message(chat_id, file_rename_ok_text(text, done), reply_markup=back_markup, thread_id=thread_id)
+				answer(file_rename_ok_text(text, done))
 		except TorrentClientError as e:
-			send_message(chat_id, get_text("ERROR_GENERIC", html.escape(str(e))), reply_markup=back_markup, thread_id=thread_id)
+			answer(get_text("ERROR_GENERIC", html.escape(str(e))))
 	elif action == "renameFolder":
 		if "/" in text:
-			send_message(chat_id, get_text("FOLDER_RENAME_INVALID"), reply_markup=back_markup, thread_id=thread_id)
+			answer(get_text("FOLDER_RENAME_INVALID"))
 			return
 		try:
 			torrent = client.get_torrent(pending["torrent_id"])
 			if torrent is None:
-				send_message(chat_id, get_text("TORRENT_NOT_FOUND"), reply_markup=back_markup, thread_id=thread_id)
+				answer(get_text("TORRENT_NOT_FOUND"))
 				return
 			failure = rename_folder_to(torrent, pending["folder_path"], text)
-			send_message(chat_id, failure or get_text("RENAME_OK_FOLDER", html.escape(text)), reply_markup=back_markup, thread_id=thread_id)
+			answer(failure or get_text("RENAME_OK_FOLDER", html.escape(text)))
 		except TorrentClientError as e:
-			send_message(chat_id, get_text("ERROR_GENERIC", html.escape(str(e))), reply_markup=back_markup, thread_id=thread_id)
+			answer(get_text("ERROR_GENERIC", html.escape(str(e))))
 	elif action == "move":
 		name = html.escape(pending.get("name", ""))
 		dest = html.escape(text)
 		progress_text = get_text("MOVING", name, dest)
 		success_text = get_text("MOVE_OK", name, dest)
-		deliver_move_order(chat_id, [pending["torrent_id"]], text, progress_text, success_text, thread_id=thread_id, reply_markup=back_markup)
+		deliver_move_order(chat_id, [pending["torrent_id"]], text, progress_text, success_text, message_id=message_id, thread_id=thread_id, reply_markup=back_markup)
 	elif action == "addDir":
 		pending_id = pending["pending_id"]
 		pending_torrent = pop_pending_torrent(pending_id)
 		if pending_torrent is None:
-			send_message(chat_id, get_text("ADD_EXPIRED"), reply_markup=back_markup, thread_id=thread_id)
+			answer(get_text("ADD_EXPIRED"))
 			return
 		result, markup, item = add_or_queue(pending_torrent, text, chat_id, thread_id)
-		sent = send_message(chat_id, result, reply_markup=markup if item is not None else back_markup, thread_id=thread_id)
-		if item is not None and sent:
-			queued_adds.set_message(item["id"], sent.message_id)
+		shown = answer(result, markup if item is not None else markup or back_markup)
+		if item is not None and shown:
+			queued_adds.set_message(item["id"], shown)
 	elif action == "autoDir":
 		bot_settings.set("auto_download_dir", text.rstrip("/") or "/")
-		send_settings_menu(chat_id, thread_id=thread_id, prefix=get_text("SETTINGS_UPDATED"), screen="add")
+		send_settings_menu(chat_id, thread_id=thread_id, prefix=get_text("SETTINGS_UPDATED"), screen="add", message_id=message_id)
 	elif action == "newSerDir":
 		new_dir = text.rstrip("/") or "/"
 		problem = new_series_dir_problem(new_dir)
 		if problem:
 			warning_text, warning_markup = new_series_dir_warning(new_dir, problem)
-			send_message(chat_id, warning_text, reply_markup=warning_markup, thread_id=thread_id)
+			answer(warning_text, warning_markup)
 			return
 		bot_settings.set("new_series_dir", new_dir)
-		send_settings_menu(chat_id, thread_id=thread_id, prefix=get_text("SETTINGS_UPDATED"), screen="add")
+		send_settings_menu(chat_id, thread_id=thread_id, prefix=get_text("SETTINGS_UPDATED"), screen="add", message_id=message_id)
 	elif action == "favDir":
 		directory = text.rstrip("/") or "/"
 		favorites = bot_settings.get("favorite_dirs") or []
@@ -7317,28 +7778,28 @@ def handle_pending_input(message, pending):
 			favorites.append(directory)
 			bot_settings.set("favorite_dirs", favorites)
 		fav_text, fav_markup = build_favorite_dirs_menu()
-		send_message(chat_id, f"{get_text('SETTINGS_UPDATED')}\n\n{fav_text}", reply_markup=fav_markup, thread_id=thread_id)
+		answer(f"{get_text('SETTINGS_UPDATED')}\n\n{fav_text}", fav_markup)
 	elif action == "replaceMin":
 		# "7", "7 días", "0,5": the days, 0 for no minimum. Back on the screen
 		# either way, like the fields of the mover
 		match = re.fullmatch(r"(\d+(?:[.,]\d+)?)\s*([a-zñáí]*)", text.strip().lower())
 		if not match or match.group(2) not in MOVER_DAY_UNITS:
-			send_settings_menu(chat_id, thread_id=thread_id, prefix=get_text("MOVER_ERROR_DAYS"), screen="replace")
+			send_settings_menu(chat_id, thread_id=thread_id, prefix=get_text("MOVER_ERROR_DAYS"), screen="replace", message_id=message_id)
 			return
 		days = min(round(float(match.group(1)[:12].replace(",", ".")), 3), REPLACE_MIN_DAYS_MAX)
 		bot_settings.set("replace_min_seed_days", int(days) if days == int(days) else days)
-		send_settings_menu(chat_id, thread_id=thread_id, prefix=get_text("SETTINGS_UPDATED"), screen="replace")
+		send_settings_menu(chat_id, thread_id=thread_id, prefix=get_text("SETTINGS_UPDATED"), screen="replace", message_id=message_id)
 	elif action == "replacePick":
 		try:
 			screen_text, markup = build_replace_pick(pending["torrent_id"], pending["filter_key"], pending["page"], text)
 		except TorrentClientError as e:
 			screen_text, markup = client_error_text(e), back_markup
-		send_message(chat_id, screen_text, reply_markup=markup, thread_id=thread_id)
+		answer(screen_text, markup)
 	elif action == "moverField":
 		# Back on the rule either way: a refused answer is told on top of it,
 		# with the buttons to try again right there
 		problem = set_mover_field(pending["field"], text)
-		send_settings_menu(chat_id, thread_id=thread_id, prefix=problem or get_text("SETTINGS_UPDATED"), screen="mover")
+		send_settings_menu(chat_id, thread_id=thread_id, prefix=problem or get_text("SETTINGS_UPDATED"), screen="mover", message_id=message_id)
 	elif action == "template":
 		kind = pending["kind"]
 		try:
@@ -7354,85 +7815,83 @@ def handle_pending_input(message, pending):
 				error_text = get_text("TPL_ERROR_PADDING_TOO_WIDE", html.escape(e.detail))
 			else:
 				error_text = get_text("TPL_ERROR_INVALID")
-			send_message(chat_id, f"{error_text}\n\n{get_text('TPL_FIELDS_HELP')}", reply_markup=back_markup, thread_id=thread_id)
+			answer(f"{error_text}\n\n{get_text('TPL_FIELDS_HELP')}")
 			return
 		bot_settings.set(f"template_{kind}", text)
 		example = {"movie": TEMPLATE_EXAMPLE_MOVIE, "series": TEMPLATE_EXAMPLE_SERIES, "season": TEMPLATE_EXAMPLE_SEASON}[kind]
 		preview = parse_name(example) or "-"
-		send_message(chat_id, get_text("TPL_SAVED", html.escape(text), html.escape(example), html.escape(preview)), reply_markup=back_markup, thread_id=thread_id)
+		answer(get_text("TPL_SAVED", html.escape(text), html.escape(example), html.escape(preview)))
 	elif action == "massRatio":
 		limit = parse_ratio(text)
 		if limit is None:
-			send_message(chat_id, get_text("RATIO_INVALID", MAX_RATIO_LIMIT), reply_markup=back_markup, thread_id=thread_id)
+			answer(get_text("RATIO_INVALID", MAX_RATIO_LIMIT))
 			return
-		sent = send_message(chat_id, "⏳", thread_id=thread_id)
-		if sent:
-			do_mass_action(chat_id, sent.message_id, "ratio", pending["mass_ctx"], f"{limit:g}")
+		if message_id:
+			do_mass_action(chat_id, message_id, "ratio", pending["mass_ctx"], f"{limit:g}")
 	elif action == "massSpeed":
 		try:
 			kbps = parse_speed(text)
 		except ValueError:
-			send_message(chat_id, get_text("INVALID_SPEED"), reply_markup=back_markup, thread_id=thread_id)
+			answer(get_text("INVALID_SPEED"))
 			return
-		sent = send_message(chat_id, "⏳", thread_id=thread_id)
-		if sent:
-			do_mass_action(chat_id, sent.message_id, "speed", pending["mass_ctx"], f"{pending['direction']}:{kbps}")
+		if message_id:
+			do_mass_action(chat_id, message_id, "speed", pending["mass_ctx"], f"{pending['direction']}:{kbps}")
 	elif action == "massMove":
-		do_mass_move_to(chat_id, pending["mass_ctx"], text, thread_id=thread_id)
+		do_mass_move_to(chat_id, pending["mass_ctx"], text, thread_id=thread_id, message_id=message_id)
 	elif action == "ratioLimit":
 		limit = parse_ratio(text)
 		if limit is None:
-			send_message(chat_id, get_text("RATIO_INVALID", MAX_RATIO_LIMIT), reply_markup=back_markup, thread_id=thread_id)
+			answer(get_text("RATIO_INVALID", MAX_RATIO_LIMIT))
 			return
 		try:
 			client.set_ratio_limit([pending["torrent_id"]], limit)
 			keep_hand_limit(pending["torrent_id"], ["ratio"])
-			send_limits_screen(chat_id, thread_id, pending, get_text("RATIO_SET_OK", html.escape(pending.get("name", "")), decimal(f"{limit:g}")), back_markup)
+			send_limits_screen(chat_id, thread_id, pending, get_text("RATIO_SET_OK", html.escape(pending.get("name", "")), decimal(f"{limit:g}")), back_markup, message_id=message_id)
 		except TorrentClientError as e:
-			send_message(chat_id, get_text("ERROR_GENERIC", html.escape(str(e))), reply_markup=back_markup, thread_id=thread_id)
+			answer(get_text("ERROR_GENERIC", html.escape(str(e))))
 	elif action == "torrentSpeed":
 		try:
 			kbps = parse_speed(text)
 		except ValueError:
-			send_message(chat_id, get_text("INVALID_SPEED"), reply_markup=back_markup, thread_id=thread_id)
+			answer(get_text("INVALID_SPEED"))
 			return
 		try:
 			client.set_torrent_speed_limit([pending["torrent_id"]], pending["direction"], kbps)
 			keep_hand_limit(pending["torrent_id"], [pending["direction"]])
-			send_limits_screen(chat_id, thread_id, pending, get_text("LIMIT_SET_OK"), back_markup)
+			send_limits_screen(chat_id, thread_id, pending, get_text("LIMIT_SET_OK"), back_markup, message_id=message_id)
 		except TorrentClientError as e:
-			send_message(chat_id, get_text("ERROR_GENERIC", html.escape(str(e))), reply_markup=back_markup, thread_id=thread_id)
+			answer(get_text("ERROR_GENERIC", html.escape(str(e))))
 	elif action == "trackerRatio":
 		limit = parse_ratio(text)
 		if limit is None:
-			send_message(chat_id, get_text("RATIO_INVALID", MAX_RATIO_LIMIT), reply_markup=back_markup, thread_id=thread_id)
+			answer(get_text("RATIO_INVALID", MAX_RATIO_LIMIT))
 			return
 		try:
 			count = set_tracker_rule(pending["tracker"], "ratio", limit)
-			send_tracker_rule_screen(chat_id, thread_id, pending["tracker"], pending["back_filter"], get_text("TRACKER_LIMITS_APPLIED", count))
+			send_tracker_rule_screen(chat_id, thread_id, pending["tracker"], pending["back_filter"], get_text("TRACKER_LIMITS_APPLIED", count), message_id=message_id)
 		except TorrentClientError as e:
-			send_message(chat_id, get_text("ERROR_GENERIC", html.escape(str(e))), reply_markup=back_markup, thread_id=thread_id)
+			answer(get_text("ERROR_GENERIC", html.escape(str(e))))
 	elif action == "trackerSpeed":
 		try:
 			kbps = parse_speed(text)
 		except ValueError:
-			send_message(chat_id, get_text("INVALID_SPEED"), reply_markup=back_markup, thread_id=thread_id)
+			answer(get_text("INVALID_SPEED"))
 			return
 		try:
 			count = set_tracker_rule(pending["tracker"], pending["direction"], kbps)
-			send_tracker_rule_screen(chat_id, thread_id, pending["tracker"], pending["back_filter"], get_text("TRACKER_LIMITS_APPLIED", count))
+			send_tracker_rule_screen(chat_id, thread_id, pending["tracker"], pending["back_filter"], get_text("TRACKER_LIMITS_APPLIED", count), message_id=message_id)
 		except TorrentClientError as e:
-			send_message(chat_id, get_text("ERROR_GENERIC", html.escape(str(e))), reply_markup=back_markup, thread_id=thread_id)
+			answer(get_text("ERROR_GENERIC", html.escape(str(e))))
 	elif action == "globalRatio":
 		limit = parse_ratio(text)
 		if limit is None:
-			send_message(chat_id, get_text("RATIO_INVALID", MAX_RATIO_LIMIT), reply_markup=back_markup, thread_id=thread_id)
+			answer(get_text("RATIO_INVALID", MAX_RATIO_LIMIT))
 			return
 		try:
 			client.set_global_ratio_limit(limit)
-			send_settings_menu(chat_id, thread_id=thread_id, prefix=get_text("SETTINGS_UPDATED"), screen="ratio")
+			send_settings_menu(chat_id, thread_id=thread_id, prefix=get_text("SETTINGS_UPDATED"), screen="ratio", message_id=message_id)
 		except TorrentClientError as e:
-			send_message(chat_id, get_text("ERROR_GENERIC", html.escape(str(e))), reply_markup=back_markup, thread_id=thread_id)
+			answer(get_text("ERROR_GENERIC", html.escape(str(e))))
 	elif action == "turtleLimit":
 		screen_name = "turtleDown" if pending.get("direction") == "down" else "turtleUp"
 		try:
@@ -7441,18 +7900,18 @@ def handle_pending_input(message, pending):
 			kbps = 0
 		if kbps <= 0:
 			# Back on its screen, with the buttons to try again right there
-			send_settings_menu(chat_id, thread_id=thread_id, prefix=get_text("SETTINGS_TURTLE_LIMIT_INVALID"), screen=screen_name)
+			send_settings_menu(chat_id, thread_id=thread_id, prefix=get_text("SETTINGS_TURTLE_LIMIT_INVALID"), screen=screen_name, message_id=message_id)
 			return
 		try:
 			client.set_alt_speed_limit(pending.get("direction") or "down", kbps)
-			send_settings_menu(chat_id, thread_id=thread_id, prefix=get_text("SETTINGS_UPDATED"), screen=screen_name)
+			send_settings_menu(chat_id, thread_id=thread_id, prefix=get_text("SETTINGS_UPDATED"), screen=screen_name, message_id=message_id)
 		except TorrentClientError as e:
-			send_message(chat_id, get_text("ERROR_GENERIC", html.escape(str(e))), reply_markup=back_markup, thread_id=thread_id)
+			answer(get_text("ERROR_GENERIC", html.escape(str(e))))
 	elif action in ("downLimit", "upLimit"):
 		try:
 			kbps = parse_speed(text)
 		except ValueError:
-			send_message(chat_id, get_text("INVALID_SPEED"), reply_markup=back_markup, thread_id=thread_id)
+			answer(get_text("INVALID_SPEED"))
 			return
 		direction = "down" if action == "downLimit" else "up"
 		try:
@@ -7461,9 +7920,9 @@ def handle_pending_input(message, pending):
 			else:
 				client.set_speed_limit(direction, kbps, enabled=True)
 				remember_speed_limit(direction, kbps)
-			send_settings_menu(chat_id, thread_id=thread_id, prefix=get_text("SETTINGS_UPDATED"), screen="speedDown" if direction == "down" else "speedUp")
+			send_settings_menu(chat_id, thread_id=thread_id, prefix=get_text("SETTINGS_UPDATED"), screen="speedDown" if direction == "down" else "speedUp", message_id=message_id)
 		except TorrentClientError as e:
-			send_message(chat_id, get_text("ERROR_GENERIC", html.escape(str(e))), reply_markup=back_markup, thread_id=thread_id)
+			answer(get_text("ERROR_GENERIC", html.escape(str(e))))
 
 
 # The last move order given for each torrent: id -> order number. A retry of
@@ -7550,11 +8009,7 @@ def deliver_move_order(chat_id, ids, new_dir, progress_text, success_text, messa
 	wrap = wrap or (lambda text: text)
 	target = target or new_dir  # What the logs call the destination
 	order = register_move_order(ids)
-	if message_id is not None:
-		edit_message(chat_id, message_id, progress_text)
-	else:
-		msg = send_message(chat_id, progress_text, thread_id=thread_id)
-		message_id = msg.message_id if msg else None
+	message_id = show_screen(chat_id, message_id, progress_text, thread_id=thread_id)
 
 	def finish(text, markup=reply_markup):
 		if message_id is not None:
@@ -7579,10 +8034,7 @@ def deliver_move_order(chat_id, ids, new_dir, progress_text, success_text, messa
 def do_mass_move_to(chat_id, mass_ctx, new_dir, thread_id=None, message_id=None):
 	"""Moves the torrents the "move all" screen counted that are still there"""
 	def answer(text, markup):
-		if message_id:
-			edit_message(chat_id, message_id, text, markup)
-		else:
-			send_message(chat_id, text, reply_markup=markup, thread_id=thread_id)
+		show_screen(chat_id, message_id, text, markup, thread_id=thread_id)
 
 	try:
 		targets = mass_targets(mass_ctx)
@@ -7851,11 +8303,20 @@ def current_dirs_text(dirs):
 
 
 def ask_for_input(chat_id, user_id, action, prompt, thread_id=None, message_id=None, **extra):
-	if message_id:
+	"""Asks for a text, in the message of the screen it was asked from. In a
+	group a bot may only be given the messages that answer its own, so there
+	the reply is forced, which Telegram only does for a new message"""
+	in_group = str(chat_id).startswith("-")
+	text = f"{prompt}\n\n{get_text('INPUT_HINT_REPLY' if in_group else 'INPUT_HINT')}"
+	markup = InlineKeyboardMarkup(force_reply=in_group or None)
+	markup.row(InlineKeyboardButton(get_text("BUTTON_CANCEL"), callback_data=build_call("cancelInput")))
+	if in_group and message_id:
 		delete_message(chat_id, message_id)
-	text = f"{prompt}\n\n{get_text('INPUT_CANCEL_HINT')}"
-	sent = send_message(chat_id, text, reply_markup=ForceReply(), thread_id=thread_id)
-	prompt_message_id = sent.message_id if sent else None
+	if message_id:
+		take_question(chat_id, message_id)
+	prompt_message_id = show_screen(chat_id, None if in_group else message_id, text, markup, thread_id=thread_id)
+	if not prompt_message_id:
+		return  # Nobody saw it: the next text is not its answer
 	# replaced: the question took the place of a screen, which comes back if it is cancelled
 	set_pending_input(chat_id, user_id, action, thread_id=thread_id, prompt_message_id=prompt_message_id,
 					replaced=bool(message_id), **extra)
@@ -7934,7 +8395,7 @@ def handle_text(message):
 		# torrent renamed to it, and the torrent was never added
 		drop_pending_input(message.chat.id, message.from_user.id)
 	else:
-		expired = expire_pending_input(message.chat.id, message.from_user.id)
+		expired = expire_pending_input(message.chat.id, message.from_user.id, bring_back=not message_links(message))
 		# A text with a link in it is a torrent to add, not the late answer
 		if (expired and expired.get("thread") == normalize_thread(message_thread(message))
 				and not message_links(message)):
@@ -8088,7 +8549,7 @@ def handle_callback(call):
 
 	tooltip = None
 	if command == "cancelInput":
-		tooltip = get_text("INPUT_CANCELLED")
+		tooltip = get_text("INPUT_CANCELLED") if holds_question(chat_id, message_id) else None
 	elif command == "cancelAdd":
 		tooltip = get_text("ADD_CANCELLED")
 	elif command == "addQCancel" and queued_adds.is_busy(call.data.split("|")[1] if "|" in call.data else ""):
@@ -8105,24 +8566,29 @@ def handle_callback(call):
 	thread_id = message_thread(call.message)
 	# A button means the user moved on from any question still waiting
 	if command != "cancelInput":
-		drop_pending_input(chat_id, call.from_user.id)
+		drop_pending_input(chat_id, call.from_user.id, pressed_message_id=message_id)
 	# Only a button that repaints this message stops it repainting itself: the
-	# dead arrows of a list and the page prompt leave it as it was, and a
-	# stopped screen would be left saying it updates itself, with no button
-	if command not in ("noop", "goto"):
+	# dead arrows of a list leave it as it was, and a stopped screen would be
+	# left saying it updates itself, with no button. A second tap on cancel
+	# comes when the screen is back, so that one looks for itself
+	if command not in ("noop", "cancelInput"):
 		stop_live_view(chat_id, message_id, thread_id)
-	dispatch_callback(chat_id, message_id, call.from_user.id, call.data, thread_id=thread_id, message_html=getattr(call.message, "html_text", None))
+	dispatch_callback(chat_id, message_id, call.from_user.id, call.data, thread_id=thread_id, message_html=message_text_html(call.message),
+					message_markup=message_keyboard(call.message))
 
 
-def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, message_html=None):
+def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, message_html=None, message_markup=None):
 	"""Runs the action encoded in a callback_data string, editing message_id.
 	thread_id is the topic the button was pressed in: the screens that answer by
 	sending a new message instead of editing must stay in that same topic.
 	message_html is the message the button is under, for the buttons that
-	update a message they did not build (the ones under an add message)"""
+	update a message they did not build (the ones under an add message), and
+	message_markup the buttons it has"""
 	parts = data.split("|")
 	command = parts[0]
 	args = parts[1:]
+	if command != "cancelInput":
+		take_question(chat_id, message_id)
 
 	try:
 		if command == "noop":
@@ -8132,7 +8598,7 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 			# Telegram does not let a message older than 48 hours be deleted:
 			# it is left without buttons instead of the tap doing nothing
 			if not delete_message(chat_id, message_id):
-				remove_markup(chat_id, message_id)
+				remove_markup(chat_id, message_id, message_html)
 
 		elif command == "dashboard" or command == "refreshDashboard":
 			show_dashboard(chat_id, thread_id=thread_id, message_id=message_id)
@@ -8190,9 +8656,9 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 				# through a nav context like the files and move screens do
 				nav_ctx = new_nav_context(torrent_id, filter_key, page)
 				markup = InlineKeyboardMarkup(row_width=1)
-				markup.add(InlineKeyboardButton(get_text("BUTTON_DELETE_KEEP_DATA"), callback_data=build_call("confirmDelete", nav_ctx, "0")))
-				markup.add(InlineKeyboardButton(get_text("BUTTON_DELETE_WITH_DATA"), callback_data=build_call("confirmDelete", nav_ctx, "1")))
-				markup.add(InlineKeyboardButton(get_text("BUTTON_CANCEL"), callback_data=build_call("info", torrent_id, filter_key, page)))
+				markup.add(InlineKeyboardButton(get_text("BUTTON_DELETE_KEEP_DATA"), callback_data=build_call("confirmDelete", nav_ctx, "0"), style=STYLE_DELETE))
+				markup.add(InlineKeyboardButton(get_text("BUTTON_DELETE_WITH_DATA"), callback_data=build_call("confirmDelete", nav_ctx, "1"), style=STYLE_DELETE))
+				markup.row(*back_close_row(build_call("info", torrent_id, filter_key, page)))
 				edit_message(chat_id, message_id, get_text("DELETE_CONFIRM", html.escape(torrent.name)), markup)
 
 		elif command == "confirmDelete":
@@ -8207,7 +8673,7 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 			client.remove_torrents([torrent_id], delete_data=with_data == "1")
 			edit_message(chat_id, message_id, get_text("DELETED", html.escape(name)), back_close_markup(build_call("list", filter_key, page)))
 
-		elif command in ("replace", "replaceOk", "rpAsk", "rpType", "rpPick", "rpOk") and not replace_enabled():
+		elif command in ("replace", "replaceOk", "rpAsk", "rpType", "rpPick", "rpOk", "addRep") and not replace_enabled():
 			# A button from when the replacement was on: it does nothing now, and says where it is switched on
 			edit_message(chat_id, message_id, get_text("REPLACE_DISABLED"), back_close_markup(settings_call("replace")))
 
@@ -8220,6 +8686,7 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 			# A torrent gone since then still has its name in the notice
 			torrent = client.get_torrent(args[0])
 			if torrent is not None:
+				keep_both(torrent)
 				edit_message(chat_id, message_id, completed_text(torrent))
 			elif message_html:
 				# The notices of before did not tell where it is, in the third line
@@ -8285,9 +8752,9 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 					nav_ctx = new_nav_context(torrent_id, filter_key, page)
 					auto_key = "BUTTON_RENAME_AUTO_ALL" if files_plan or folders_plan else "BUTTON_RENAME_AUTO"
 					markup = InlineKeyboardMarkup(row_width=1)
-					markup.add(InlineKeyboardButton(get_text(auto_key), callback_data=build_call("renameAuto", nav_ctx)))
+					markup.add(InlineKeyboardButton(get_text(auto_key), callback_data=build_call("renameAuto", nav_ctx), style=STYLE_SUGGESTED))
 					markup.add(InlineKeyboardButton(get_text("BUTTON_RENAME_MANUAL"), callback_data=build_call("renameManual", nav_ctx)))
-					markup.add(InlineKeyboardButton(get_text("BUTTON_CANCEL"), callback_data=build_call("info", torrent_id, filter_key, page)))
+					markup.row(*back_close_row(build_call("info", torrent_id, filter_key, page)))
 					edit_message(chat_id, message_id, torrent_rename_text(torrent, suggested, files_plan, folders_plan, skipped), markup)
 				else:
 					ask_for_input(chat_id, user_id, "rename", get_text(rename_key(torrent, "RENAME_ASK"), html.escape(torrent.name)),
@@ -8452,8 +8919,8 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 						if skipped:
 							text += f"\n\n{get_text('FILES_RENAME_SKIPPED', skipped)}"
 						markup = InlineKeyboardMarkup(row_width=1)
-						markup.add(InlineKeyboardButton(get_text("BUTTON_CONFIRM"), callback_data=build_call("filesAllOk", ctx_id, folder_index, file_page)))
-						markup.add(InlineKeyboardButton(get_text("BUTTON_CANCEL"), callback_data=back_call))
+						markup.add(InlineKeyboardButton(get_text("BUTTON_CONFIRM"), callback_data=build_call("filesAllOk", ctx_id, folder_index, file_page), style=STYLE_ON))
+						markup.row(*back_close_row(back_call))
 						edit_message(chat_id, message_id, text, markup)
 					else:
 						files_done, folders_done, errors = apply_full_plan(torrent_id, files_plan, folders_plan)
@@ -8510,16 +8977,23 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 				ask_for_input(chat_id, user_id, "move", prompt, thread_id=thread_id, message_id=message_id, torrent_id=torrent_id, name=name, back_call=back_call)
 
 		elif command in ("serMove", "serUndo"):
-			place_series_from_message(chat_id, message_id, message_html, args[0], args[1])
+			place_series_from_message(chat_id, message_id, message_html, args[0], args[1], kept=only_buttons(message_markup, ADD_REPLACE_COMMANDS))
 
 		elif command == "serDrop":
 			if message_html:
-				edit_message(chat_id, message_id, without_series_block(message_html))
+				edit_message(chat_id, message_id, without_series_block(message_html), only_buttons(message_markup, ADD_REPLACE_COMMANDS))
 			else:
 				remove_markup(chat_id, message_id)
 
 		elif command == "serKeep":
-			remove_markup(chat_id, message_id)
+			kept = only_buttons(message_markup, ADD_REPLACE_COMMANDS)
+			if kept and message_html:
+				edit_message(chat_id, message_id, message_html, kept)
+			else:
+				remove_markup(chat_id, message_id, message_html)
+
+		elif command in ADD_REPLACE_COMMANDS:
+			answer_add_replace(chat_id, message_id, command, args, message_html, only_buttons(message_markup, SERIES_COMMANDS))
 
 		elif command == "search":
 			ask_for_input(chat_id, user_id, "search", get_text("SEARCH_ASK"), thread_id=thread_id, message_id=message_id)
@@ -9047,7 +9521,7 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 			except (IndexError, ValueError):
 				new_id = None
 			if new_id is not None:
-				pending_replaces.cancel(new_id)
+				cancel_pending_of(new_id, "new")
 			render_settings(chat_id, message_id, "scheduled" if pending_replaces.entries() else "replace")
 
 		elif command in ("moverAsk", "moverType"):
@@ -9060,15 +9534,14 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 			edit_message(chat_id, message_id, text, markup)
 
 		elif command == "moverRun":
-			# The notice of the move is a message of its own, which the move
-			# updates when it is over: this screen has nothing left to offer,
-			# and painting another one would mean asking a manager that may
-			# not answer while it moves
-			plan = run_auto_mover(force=True, chat_id=chat_id, thread_id=thread_id)
-			if plan.outcome == "move":
-				if not delete_message(chat_id, message_id):
-					remove_markup(chat_id, message_id)
-			else:
+			# The notice of the move takes the place of this screen, and the
+			# move updates it when it is over
+			plan = run_auto_mover(force=True, chat_id=chat_id, thread_id=thread_id, message_id=message_id)
+			with _auto_mover_lock:
+				job = _auto_mover_job[0] or {}
+			if message_id and (job.get("chat_id"), job.get("message_id")) == (chat_id, message_id):
+				pass  # Its notice is this message, also for a second tap
+			elif plan.outcome != "move":
 				edit_message(chat_id, message_id, mover_outcome_text(plan), back_close_markup(settings_call("mover")))
 
 		elif command == "tplMenu":
@@ -9098,18 +9571,14 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 				edit_message(chat_id, message_id, get_text("SEARCH_EXPIRED"), back_close_markup())
 			else:
 				ask_for_input(chat_id, user_id, "gotoPage", get_text("GOTO_PAGE_ASK", pages), thread_id=thread_id,
-							back_call=f"{base}|{page}", target_message_id=message_id, base=base, pages=pages)
+							message_id=message_id, back_call=f"{base}|{page}", base=base, pages=pages)
 
 		elif command == "cancelInput":
-			pending_input = pop_pending_input(chat_id, user_id, any_thread=True)
-			back_call = (pending_input or {}).get("back_call")
-			if back_to_add_dir(chat_id, pending_input, message_id=message_id):
-				pass
-			elif back_call:
-				# The tap already told it was cancelled
-				dispatch_callback(chat_id, message_id, user_id, back_call, thread_id=thread_id)
-			else:
-				show_dashboard(chat_id, thread_id=thread_id, message_id=message_id)
+			question = take_question(chat_id, message_id)
+			if question is None and is_question_closed(chat_id, message_id):
+				return  # Tapped twice, or already answered: what comes next is on its way
+			stop_live_view(chat_id, message_id, thread_id)
+			cancel_question(chat_id, user_id, message_id, question, thread_id=thread_id)
 
 		else:
 			debug(f"Unknown callback: {data}")
@@ -9281,8 +9750,9 @@ def poll_torrents(states, had_before=None):
 		del states[torrent_id]
 	if added_again:
 		tracker_limits.unmark(added_again)
-		for torrent_id in added_again:
-			cancel_pending_of(torrent_id)
+		for torrent in torrents:
+			if str(torrent.id) in added_again:
+				forget_replaces_before(torrent)
 	new_ids = [str(t.id) for t in torrents if str(t.id) not in states]
 	external = set()
 	late = {}

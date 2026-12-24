@@ -19,7 +19,12 @@ days and the bot restarts meanwhile:
 		"ts": when it was scheduled,
 		"added": {id: when the manager says it was added}, of every torrent
 			in it: an id is not enough to know a torrent by, the same one
-			removed and added again has it too}}
+			removed and added again has it too,
+		"whole": whether the new one was downloading all its files}}
+and next to it, the torrents whose replacement was turned down before they
+finished, not to ask again: {torrent id: {"added": ..., "ts": ...}}, and the
+add messages that are asking about it: {torrent id: {"chat", "message",
+"text", "buttons": the other ones it has, "ts"}}
 A new torrent has one replacement at most and an old one is in one at most. A
 torrent can be on both sides, A replacing B while B replaces C, but a chain
 never comes back to where it started: schedule() is what keeps it so. When A
@@ -40,6 +45,10 @@ DAY = 86400
 
 _lock = threading.RLock()
 _pending = None  # new torrent id -> entry
+_declined = {}  # torrent id -> {"added", "ts"}
+_questions = {}  # torrent id -> {"chat", "message", "text", "buttons", "ts"}
+DECLINED_TTL = 180 * DAY  # Kept at most: a torrent removed before finishing is never asked about
+SAME_ADD_SECONDS = 5  # Managers round the date a torrent was added
 
 
 def _number(value):
@@ -102,14 +111,15 @@ def _clean(entry):
 		"old_names": {torrent_id: str(old_names.get(torrent_id) or "") for torrent_id in old},
 		"ts": entry["ts"] if _number(entry.get("ts")) else time.time(),
 		"added": {str(torrent_id): value for torrent_id, value in added.items() if _number(value) and value > 0},
+		"whole": bool(entry.get("whole")),
 	}
 
 
 def _load():
-	global _pending
+	global _pending, _declined, _questions
 	if _pending is not None:
 		return
-	_pending = {}
+	_pending, _declined, _questions = {}, {}, {}
 	try:
 		with open(STATE_FILE, "r", encoding="utf-8") as file:
 			stored = json.load(file)
@@ -117,6 +127,10 @@ def _load():
 			entry = _clean(entry)
 			if entry is not None:
 				_pending[str(new_id)] = entry
+		_declined = {str(torrent_id): {"added": value["added"], "ts": value["ts"]} for torrent_id, value in (stored.get("declined") or {}).items()
+					if isinstance(value, dict) and _number(value.get("added")) and _number(value.get("ts"))}
+		_questions = {str(torrent_id): value for torrent_id, value in (stored.get("questions") or {}).items()
+					if isinstance(value, dict) and {"chat", "message", "text", "buttons", "ts"} <= set(value)}
 	except FileNotFoundError:
 		pass
 	except Exception as e:
@@ -128,13 +142,13 @@ def _save():
 		os.makedirs(CONFIG_PATH, exist_ok=True)
 		tmp_file = STATE_FILE + ".tmp"
 		with open(tmp_file, "w", encoding="utf-8") as file:
-			json.dump({"pending": _pending}, file, indent=4)
+			json.dump({"pending": _pending, "declined": _declined, "questions": _questions}, file, indent=4)
 		os.replace(tmp_file, STATE_FILE)
 	except Exception as e:
 		error(f"Cannot write {STATE_FILE}: {e}")
 
 
-def schedule(new_id, new_name, olds, name=None, added=None):
+def schedule(new_id, new_name, olds, name=None, added=None, whole=False):
 	"""Writes down that new_id replaces olds, [(id, name)], taking name
 	afterwards (None keeps its own). added is {id: when it was added} of the
 	torrents in it. What new_id was already going to replace stays in it.
@@ -150,8 +164,9 @@ def schedule(new_id, new_name, olds, name=None, added=None):
 		old_names = dict(before["old_names"], **dict(olds))
 		entry = _clean({"old": before["old"] + [old_id for old_id, _ in olds if old_id not in before["old"]],
 						"name": name or before.get("name"), "new_name": new_name, "old_names": old_names,
-						"ts": before.get("ts") or time.time(), "added": dict(before["added"], **(added or {}))})
+						"ts": before.get("ts") or time.time(), "added": dict(before["added"], **(added or {})), "whole": whole or before.get("whole")})
 		_pending[new_id] = entry
+		_declined.pop(new_id, None)
 		_save()
 		return copy.deepcopy(entry)
 
@@ -219,7 +234,7 @@ def inherit(new_id, new_name, gone_ids, name=None, added=None):
 						"name": name or before.get("name"), "new_name": new_name,
 						"old_names": dict(before["old_names"], **inherited),
 						# The latest of them: none is made to wait less than it had to
-						"ts": max([before["ts"]] + [entry["ts"] for entry in taken]), "added": dict(before["added"], **dates)})
+						"ts": max([before["ts"]] + [entry["ts"] for entry in taken]), "added": dict(before["added"], **dates), "whole": before.get("whole")})
 		if entry is not None:
 			_pending[new_id] = entry
 		_save()
@@ -278,6 +293,49 @@ def drop_old(new_id, old_id):
 			entry = None
 		_save()
 		return copy.deepcopy(entry)
+
+
+def decline(new_id, added):
+	"""new_id replaces nothing: it is not asked again when it finishes"""
+	with _lock:
+		_load()
+		now = time.time()
+		for torrent_id in [key for key, value in _declined.items() if now - value["ts"] > DECLINED_TTL]:
+			del _declined[torrent_id]
+		_declined[str(new_id)] = {"added": added or 0, "ts": now}
+		_save()
+
+
+def ask(new_id, chat_id, message_id, text, buttons):
+	"""The add message of new_id is asking whether it replaces another"""
+	with _lock:
+		_load()
+		now = time.time()
+		for torrent_id in [key for key, value in _questions.items() if now - value["ts"] > DECLINED_TTL]:
+			del _questions[torrent_id]
+		_questions[str(new_id)] = {"chat": chat_id, "message": message_id, "text": text, "buttons": buttons, "ts": now}
+		_save()
+
+
+def take_question(new_id, chat_id=None, message_id=None):
+	"""The message that is asking about new_id, which stops being remembered,
+	or None. With a message, only if it is that one"""
+	with _lock:
+		_load()
+		question = _questions.get(str(new_id))
+		if question is None or (message_id is not None and (str(question["chat"]), question["message"]) != (str(chat_id), message_id)):
+			return None
+		del _questions[str(new_id)]
+		_save()
+		return question
+
+
+def is_declined(new_id, added):
+	"""Not when the torrent was removed and added again since"""
+	with _lock:
+		_load()
+		value = _declined.get(str(new_id))
+		return value is not None and (not value["added"] or not added or abs(value["added"] - added) <= SAME_ADD_SECONDS)
 
 
 def claim(new_id, old_ids):
