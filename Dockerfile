@@ -3,7 +3,7 @@ ARG BASE_IMAGE=alpine:3.25.1
 FROM ${BASE_IMAGE}
 ARG BASE_IMAGE
 
-ARG VERSION=1.19.0
+ARG VERSION=1.20.0
 
 # Standard OCI labels. The version comes from the same VERSION that picks the
 # source tag below, so it cannot say one thing and contain another; it is
@@ -38,6 +38,7 @@ RUN apk add --no-cache python3 py3-pip tzdata curl unzip && \
     mv /tmp/torrent-controller-bot-${VERSION}/pending_replaces.py /app && \
     mv /tmp/torrent-controller-bot-${VERSION}/auto_mover.py /app && \
     mv /tmp/torrent-controller-bot-${VERSION}/add_queue.py /app && \
+    mv /tmp/torrent-controller-bot-${VERSION}/rich_text.py /app && \
     mv /tmp/torrent-controller-bot-${VERSION}/torrent_clients /app && \
     mv /tmp/torrent-controller-bot-${VERSION}/locale /app && \
     mv /tmp/torrent-controller-bot-${VERSION}/requirements.txt /app && \

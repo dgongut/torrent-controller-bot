@@ -32,10 +32,11 @@ from add_queue import AddQueue, MAX_AGE as ADD_QUEUE_MAX_AGE
 import bot_settings
 import config as _config_module
 import pending_replaces
+import rich_text
 import telemetry
 import tracker_limits
 
-VERSION = "1.19.0"
+VERSION = "1.20.0"
 
 if LANGUAGE.lower() not in ("es", "en"):
 	error("LANGUAGE only can be ES/EN")
@@ -70,13 +71,19 @@ def get_text(key, *args):
 		# "Price$2Off") must not get the second argument put inside it
 		def argument(match):
 			index = int(match.group(1))
-			return str(args[index - 1]) if 1 <= index <= len(args) else match.group(0)
+			if not 1 <= index <= len(args):
+				return match.group(0)
+			value = str(args[index - 1])
+			if match.group(2) is None:
+				return value
+			return f"{value} {match.group(2) if value == '1' else match.group(3)}"
 		translated_text = _PLACEHOLDER.sub(argument, translated_text)
 
 	return translated_text
 
 
-_PLACEHOLDER = re.compile(r"\$(\d+)")
+# $1, or $1{file|files} for a number with what it counts, one or more of them
+_PLACEHOLDER = re.compile(r"\$(\d+)(?:\{([^|{}]*)\|([^|{}]*)\})?")
 
 
 def parse_name(filename):
@@ -263,8 +270,34 @@ def format_eta(seconds):
 	return f"{minutes}m"
 
 
+def moment(timestamp, text=None, lasting=False):
+	"""A date as how long ago it was or how long until it, which the Telegram
+	app keeps counting, or as itself when it is lasting. text is for an app
+	that cannot, the date by default"""
+	return rich_text.moment(timestamp, text or datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M"), lasting)
+
+
 def truncate(text, length=MAX_NAME_LENGTH_IN_BUTTON):
 	return text if len(text) <= length else text[:length - 1] + "…"
+
+
+# Extensions kept as such in a name, besides the ones of videos and subtitles
+FILE_EXTENSIONS = {"iso", "img", "zip", "rar", "7z", "gz", "xz", "tar", "exe", "dmg", "apk", "jpg", "jpeg", "png", "nfo", "txt", "pdf", "epub", "mobi",
+				"cbr", "cbz", "mp3", "flac", "m4a", "m4b", "ogg", "wav", "sfv"}
+
+
+def spaced_name(name):
+	"""A name to be read, with spaces where it has dots: without them a long
+	one has nowhere to break and widens its whole table. The ones of a number
+	stay (5.1, 24.04.1, 2026.12.01), and so does the one of the extension"""
+	known = is_video_file(name) or is_subtitle_file(name) or file_extension(name) in FILE_EXTENSIONS
+	stem, extension = (name[:name.rindex(".")], name[name.rindex("."):]) if known else (name, "")
+	return name if " " in name else (re.sub(r"(?<!\d)[._]+|[._]+(?!\d{1,2}(?![0-9A-Za-z]))", " ", stem).strip() + extension) or name or "?"
+
+
+def share_text(share):
+	"""How much of something there is, which is not told whole until it is"""
+	return f"{100 if share >= 100 else min(int(share), 99)}%"
 
 
 def truncate_dir(path, length=30):
@@ -278,6 +311,13 @@ def build_call(command, *args):
 	if size > MAX_CALLBACK_DATA_BYTES:
 		warning(f"callback_data too long ({size} bytes), Telegram will reject the keyboard: {call}")
 	return call
+
+
+def opened_by_name(markup, rows, icon, name, figure, call, label=None):
+	"""Adds something to a list that is a table: a row opened by its name, with
+	a figure, and the same button to the keyboard, for a plain message"""
+	rows.append([f"{icon} {rich_text.button(truncate(name), call)}", figure])
+	markup.add(InlineKeyboardButton(label or f"{icon} {truncate(name)} ({figure})", callback_data=call))
 
 
 def pagination_row(page, pages, *base):
@@ -301,13 +341,15 @@ def is_authorized(user_id, chat_id):
 	return True
 
 
-_HTML_TAG = re.compile(r"<(/?)([a-z]+)[^>]*>")
+_HTML_TAG = re.compile(r"<(/?)([a-z][a-z0-9-]*)[^>]*>")
 
 
 def _pending_close_tags(text):
 	"""The HTML a cut would leave open, as the closing tags it still needs"""
 	stack = []
 	for closing, tag in _HTML_TAG.findall(text):
+		if tag in ("hr", "copy"):
+			continue  # They have nothing to close
 		if closing:
 			if stack and stack[-1] == tag:
 				stack.pop()
@@ -316,16 +358,16 @@ def _pending_close_tags(text):
 	return "".join(f"</{tag}>" for tag in reversed(stack))
 
 
-def clamp_text(text):
+def clamp_text(text, limit=MAX_MESSAGE_LENGTH):
 	"""A torrent or file name long enough to push a screen past the Telegram
 	limit would only get the message rejected, and the screen would silently
 	stay as it was, so it is cut here instead. The cut prefers a line boundary
 	because every line closes its own tags, and whatever is still open at the
 	cut is closed so Telegram can parse what is left"""
-	if len(text) <= MAX_MESSAGE_LENGTH:
+	if len(text) <= limit:
 		return text
 	marker = f"\n{get_text('MESSAGE_TRUNCATED')}"
-	budget = MAX_MESSAGE_LENGTH - len(marker)
+	budget = limit - len(marker)
 	cut = text[:budget]
 	if "\n" in cut:
 		cut = cut[:cut.rindex("\n")]
@@ -395,21 +437,20 @@ def fit_row(row):
 	return fit_row(row[:half]) + fit_row(row[half:])
 
 
-def rich_message(text, markup):
-	"""A screen as a rich message: the text and its buttons under it, inside
-	the message. A line break is nothing there, so each block of text between
-	blank lines is a paragraph and the rest of the breaks are tags"""
-	parts = []
-	for piece in re.split(r"(<pre>.*?</pre>)", text, flags=re.DOTALL):
-		if piece.startswith("<pre>"):
-			parts.append(piece)
-			continue
-		for block in re.split(r"\n{2,}", piece.strip("\n")):
-			if block:
-				parts.append(f"<p>{block.replace(chr(10), '<br>')}</p>")
-	for row in (fitted for row in markup.keyboard if row for fitted in fit_row(row)):
+def rich_message(text, markup=None):
+	"""A screen as a rich message: the text (see rich_text) and its buttons
+	under it, inside the message"""
+	parts = [rich_text.to_rich(text)]
+	# The ones the text already has are not under it too
+	inside = rich_text.button_data(text)
+	rows = [[button for button in row if button.callback_data not in inside] for row in (markup.keyboard if markup else [])]
+	for row in (fitted for row in rows if row for fitted in fit_row(row)):
 		parts.append("<tg-button-row>")
 		for button in row:
+			if button.callback_data == "noop":
+				# The arrow of a list that leads nowhere is seen as such
+				parts.append(f'<tg-button type="disabled">{html.escape(button.text)}</tg-button>')
+				continue
 			style = f' style="{button.style}"' if button.style else ""
 			parts.append(f'<tg-button type="callback_data"{style} data="{html.escape(button.callback_data)}">{html.escape(button.text)}</tg-button>')
 		parts.append("</tg-button-row>")
@@ -422,7 +463,7 @@ def message_keyboard(message):
 	rich = (getattr(message, "json", None) or {}).get("rich_message")
 	if not rich:
 		return getattr(message, "reply_markup", None)
-	rows = [[InlineKeyboardButton(_rich_plain(button.get("text") or ""), callback_data=button["callback_data"], style=button.get("style"))
+	rows = [[InlineKeyboardButton(html.unescape(rich_text.without_tags(rich_text.inline_html(button.get("text") or ""))), callback_data=button["callback_data"], style=button.get("style"))
 			for button in block["buttons"] if button.get("callback_data")]
 			for block in rich.get("blocks") or [] if block.get("type") == "buttons"]
 	return InlineKeyboardMarkup(keyboard=rows) if any(rows) else None
@@ -438,6 +479,12 @@ def goes_inside(markup):
 	"""Whether the buttons go inside the message. Not the ones of a question
 	that forces the reply: that only exists for a keyboard under it"""
 	return isinstance(markup, InlineKeyboardMarkup) and any(markup.keyboard) and not markup.force_reply
+
+
+def goes_rich(text, markup):
+	"""Whether a message is sent as a rich one: for its buttons, or for what
+	only a rich message can show. Not a question that forces the reply"""
+	return goes_inside(markup) or (not getattr(markup, "force_reply", None) and rich_text.has_blocks(text))
 
 
 def is_message_gone(e):
@@ -466,19 +513,18 @@ def deliver_rich(rich, plain):
 
 def send_message(chat_id, text, reply_markup=None, thread_id=None):
 	text, reply_markup = without_closed_question(text, reply_markup)
-	text = clamp_text(text)
 	where = {}
 	thread_id = normalize_thread(thread_id)
 	if thread_id:
 		where["message_thread_id"] = thread_id
 
 	def plain():
-		return bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=reply_markup, disable_web_page_preview=True, **where)
+		return bot.send_message(chat_id, clamp_text(rich_text.to_plain(text)), parse_mode="HTML", reply_markup=reply_markup, disable_web_page_preview=True, **where)
 
 	def send():
-		if not goes_inside(reply_markup):
+		if not goes_rich(text, reply_markup):
 			return plain()
-		return deliver_rich(lambda: bot.send_rich_message(chat_id, rich_message(text, reply_markup), **where), plain)
+		return deliver_rich(lambda: bot.send_rich_message(chat_id, rich_message(clamp_text(text, MAX_RICH_LENGTH), reply_markup), **where), plain)
 
 	sent = message_queue.enqueue_and_wait(send)
 	if sent:
@@ -498,15 +544,15 @@ def _edit(chat_id, message_id, text, reply_markup, retry=True):
 		debug(f"Message {message_id} holds a question now, not painted over")
 		return None, False
 	text, reply_markup = without_closed_question(text, reply_markup)
-	text = clamp_text(text)
 
 	def plain():
-		return bot.edit_message_text(text, chat_id, message_id, parse_mode="HTML", reply_markup=reply_markup, disable_web_page_preview=True)
+		return bot.edit_message_text(clamp_text(rich_text.to_plain(text)), chat_id, message_id, parse_mode="HTML", reply_markup=reply_markup, disable_web_page_preview=True)
 
 	def edit():
-		if not goes_inside(reply_markup):
+		if not goes_rich(text, reply_markup):
 			return plain()
-		return deliver_rich(lambda: bot.edit_message_text(chat_id=chat_id, message_id=message_id, rich_message=rich_message(text, reply_markup)), plain)
+		return deliver_rich(lambda: bot.edit_message_text(chat_id=chat_id, message_id=message_id,
+														rich_message=rich_message(clamp_text(text, MAX_RICH_LENGTH), reply_markup)), plain)
 
 	for attempt in range(1, EDIT_ATTEMPTS + 1):
 		try:
@@ -539,42 +585,13 @@ def show_screen(chat_id, message_id, text, reply_markup=None, thread_id=None):
 	return sent.message_id if sent else None
 
 
-_RICH_TAGS = {"bold": "b", "italic": "i", "underline": "u", "strikethrough": "s", "code": "code"}
-
-
-def _rich_text_html(text):
-	"""A RichText as Telegram gives it (a string, a list, or an object with a
-	type and more text) in the HTML of a plain message"""
-	if isinstance(text, str):
-		return html.escape(text, quote=False)
-	if isinstance(text, list):
-		return "".join(_rich_text_html(part) for part in text)
-	inner = _rich_text_html(text.get("text") or "")
-	if text.get("type") in _RICH_TAGS:
-		tag = _RICH_TAGS[text["type"]]
-		return f"<{tag}>{inner}</{tag}>"
-	# A link written as such by Telegram (its text is the address) needs no tag
-	if text.get("type") == "url" and text.get("url") and text.get("text") != text["url"]:
-		return f'<a href="{html.escape(text["url"])}">{inner}</a>'
-	return inner
-
-
-def _rich_plain(text):
-	return html.unescape(re.sub(r"<[^>]*>", "", _rich_text_html(text)))
-
-
 def message_text_html(message):
 	"""The HTML of the text of a message of the bot, rich or not and without
 	its buttons, to update it. None when Telegram does not give it"""
 	rich = (getattr(message, "json", None) or {}).get("rich_message")
 	if not rich:
 		return getattr(message, "html_text", None)
-	blocks = []
-	for block in rich.get("blocks") or []:
-		if block.get("text"):
-			text = _rich_text_html(block["text"])
-			blocks.append(f"<pre>{text}</pre>" if block.get("type") == "pre" else text)
-	return "\n\n".join(blocks) or None
+	return rich_text.from_blocks(rich.get("blocks") or []) or None
 
 
 def send_notice(chat_id, text, thread_id=None):
@@ -992,48 +1009,31 @@ def get_filtered_torrents(filter_key):
 # DASHBOARD
 # ---------------------------------------------------------------------------
 
-def transfer_stats_lines(title, downloaded, uploaded, seconds, starts):
-	"""Block of the dashboard with what the manager has transferred in a period,
-	nothing when it does not report it. Values below 0 are unknown"""
-	if downloaded < 0 and uploaded < 0:
-		return []
-	lines = ["", get_text(title), get_text("DASHBOARD_STATS_TRANSFER", sizeof_fmt(downloaded), sizeof_fmt(uploaded))]
-	extra = []
-	if downloaded > 0 and uploaded >= 0:
-		extra.append(get_text("DASHBOARD_STATS_RATIO", decimal(f"{uploaded / downloaded:.2f}")))
-	if seconds >= 0:
-		extra.append(get_text("DASHBOARD_STATS_TIME", format_eta(seconds)))
-	if starts > 0:
-		extra.append(get_text("DASHBOARD_STATS_SESSIONS", starts))
-	if extra:
-		lines.append(" · ".join(extra))
-	return lines
+def transfer_stats_table(periods):
+	"""Table of the dashboard with what the manager has transferred, a row per
+	period: (title, downloaded, uploaded). A period the manager does not
+	report is left out. Values below 0 are unknown"""
+	return rich_text.table(
+		[[get_text(title), sizeof_fmt(down), sizeof_fmt(up), decimal(f"{up / down:.2f}") if down > 0 and up >= 0 else "-"]
+			for title, down, up in periods if down >= 0 or up >= 0],
+		header=["", get_text("DASHBOARD_STATS_DOWN"), get_text("DASHBOARD_STATS_UP"), get_text("DASHBOARD_STATS_RATIO")])
 
 
 def build_dashboard(refreshing):
 	summary = client.get_summary()
 	counts = summary.counts
 
-	lines = [get_text("DASHBOARD_TITLE", summary.total), ""]
-	for status in (TorrentStatus.DOWNLOADING, TorrentStatus.SEEDING, TorrentStatus.PAUSED,
-			TorrentStatus.QUEUED, TorrentStatus.CHECKING, TorrentStatus.ERROR):
-		lines.append(f"{STATUS_EMOJI[status]} {get_text(STATUS_TEXT_KEY[status])}: <b>{counts.get(status, 0)}</b>")
-		if status == TorrentStatus.DOWNLOADING:
-			lines.append(f"🔽 {get_text('STATUS_DOWNLOADING_NOW')}: <b>{summary.downloading}</b>")
-		if status == TorrentStatus.SEEDING:
-			lines.append(f"🔼 {get_text('STATUS_UPLOADING')}: <b>{summary.uploading}</b>")
-	lines.append(f"✅ {get_text('STATUS_COMPLETED')}: <b>{summary.completed}</b>")
-	lines.append("")
+	# How many there are of each kind is on the buttons, and only there
+	lines = [get_text("DASHBOARD_TITLE", summary.total)]
 	lines.append(get_text("DASHBOARD_SPEEDS", sizeof_fmt(summary.download_rate), sizeof_fmt(summary.upload_rate)))
 	if summary.free_space >= 0:
 		lines.append(get_text("DASHBOARD_FREE_SPACE", sizeof_fmt(summary.free_space)))
 	if summary.alt_speed_enabled:
 		lines.append(get_text("DASHBOARD_TURTLE_ON"))
-	for title, downloaded, uploaded, seconds, starts in (
-			("DASHBOARD_STATS_SESSION", summary.session_downloaded, summary.session_uploaded, summary.session_seconds, -1),
-			("DASHBOARD_STATS_TOTAL", summary.total_downloaded, summary.total_uploaded, summary.total_seconds, summary.session_count)):
-		lines.extend(transfer_stats_lines(title, downloaded, uploaded, seconds, starts))
-	lines.append("")
+	lines += ["", transfer_stats_table([
+		("DASHBOARD_STATS_SESSION", summary.session_downloaded, summary.session_uploaded),
+		("DASHBOARD_STATS_TOTAL", summary.total_downloaded, summary.total_uploaded),
+	]), ""]
 	lines.append(live_footer(refreshing))
 
 	markup = InlineKeyboardMarkup(row_width=2)
@@ -1088,7 +1088,7 @@ def show_dashboard(chat_id, message_id=None, thread_id=None):
 def live_footer(refreshing):
 	if refreshing:
 		return get_text("DASHBOARD_AUTOUPDATING")
-	return get_text("DASHBOARD_LAST_UPDATE", datetime.now().strftime("%H:%M:%S"))
+	return get_text("DASHBOARD_LAST_UPDATE", moment(time.time(), datetime.now().strftime("%H:%M:%S")))
 
 
 def live_buttons(refreshing, refresh_call, *buttons):
@@ -1314,16 +1314,20 @@ def build_list(filter_key, page, refreshing=False, order=None):
 		text += "\n" + get_text("LIST_SIZE", sizeof_fmt(sum(t.total_size or 0 for t in torrents)))
 	if total == 0:
 		text += f"\n\n{get_text('LIST_EMPTY')}"
-	text += f"\n\n{live_footer(refreshing)}"
 
+	# Each torrent is a row of a table, opened by its name. The same buttons go
+	# in the keyboard, which is where a plain message has them
 	markup = InlineKeyboardMarkup(row_width=1)
+	rows = []
 	start = page * TORRENTS_PER_PAGE
 	for torrent in torrents[start:start + TORRENTS_PER_PAGE]:
 		emoji = STATUS_EMOJI.get(torrent.status, "")
+		call = build_call("info", torrent.id, filter_key, page)
+		rows.append([f"{emoji} {rich_text.button(truncate(spaced_name(torrent.name)), call)}", share_text(100 if torrent.is_finished else torrent.progress),
+					sizeof_fmt(torrent.total_size) if torrent.total_size else "-"])
 		progress = "" if torrent.is_finished else f" {torrent.progress:.0f}%"
-		markup.add(InlineKeyboardButton(
-			f"{emoji}{progress} {truncate(torrent.name)}",
-			callback_data=build_call("info", torrent.id, filter_key, page)))
+		markup.add(InlineKeyboardButton(f"{emoji}{progress} {truncate(torrent.name)}", callback_data=call))
+	text += f"\n{rich_text.table(rows, figures=True)}\n{live_footer(refreshing)}"
 
 	if pages > 1:
 		markup.row(*pagination_row(page, pages, "list", filter_key))
@@ -1454,36 +1458,38 @@ def build_detail(torrent_id, filter_key, page, refreshing=False):
 
 	emoji = STATUS_EMOJI.get(torrent.status, "")
 	status_label = get_text(STATUS_TEXT_KEY.get(torrent.status, "STATUS_ALL"))
-	lines = [f"<b>{html.escape(torrent.name)}</b>", ""]
-	status_text = f"{get_text('INFO_STATUS')}: {emoji} {status_label}"
+	# Everything it has goes in the table, and under it only what is not always
+	# there: a note, an error, a replacement
+	rows = []
+	status_text = f"{emoji} {status_label}"
 	idle = torrent.status in (TorrentStatus.DOWNLOADING, TorrentStatus.SEEDING) and not torrent.download_rate and not torrent.upload_rate
 	if idle and torrent.last_activity:
-		status_text += f" · {get_text('INFO_IDLE', format_eta(max(int(time.time() - torrent.last_activity), 0)))}"
-	lines.append(status_text)
-	progress_text = f"{get_text('INFO_PROGRESS')}: {decimal(f'{torrent.progress:.1f}')}%"
+		status_text += f" · {get_text('INFO_IDLE', moment(min(torrent.last_activity, time.time())))}"
+	rows.append([get_text("INFO_STATUS"), status_text])
+	progress_text = f"{decimal(f'{torrent.progress:.1f}')}%"
 	if torrent.status == TorrentStatus.DOWNLOADING and torrent.availability >= 0:
 		progress_text += f" · {get_text('INFO_AVAILABILITY', decimal(f'{round(torrent.availability, 2):g}'))}"
-	lines.append(progress_text)
-	lines.append(f"{get_text('INFO_SIZE')}: {sizeof_fmt(torrent.total_size)}")
+	rows.append([get_text("INFO_PROGRESS"), progress_text])
+	rows.append([get_text("INFO_SIZE"), sizeof_fmt(torrent.total_size)])
 	down_cap = f" · {get_text('INFO_SPEED_LIMIT', speed_limit_text(torrent.download_limit))}" if torrent.download_limit > 0 else ""
 	up_cap = f" · {get_text('INFO_SPEED_LIMIT', speed_limit_text(torrent.upload_limit))}" if torrent.upload_limit > 0 else ""
-	lines.append(f"{get_text('INFO_DOWNLOADED')}: {sizeof_fmt(torrent.downloaded)} (🔽 {sizeof_fmt(torrent.download_rate)}/s{down_cap})")
-	lines.append(f"{get_text('INFO_UPLOADED')}: {sizeof_fmt(torrent.uploaded)} (🔼 {sizeof_fmt(torrent.upload_rate)}/s{up_cap})")
-	ratio_text = f"{get_text('INFO_RATIO')}: {decimal(torrent.ratio)}"
+	rows.append([get_text("INFO_DOWNLOADED"), f"{sizeof_fmt(torrent.downloaded)} (🔽 {sizeof_fmt(torrent.download_rate)}/s{down_cap})"])
+	rows.append([get_text("INFO_UPLOADED"), f"{sizeof_fmt(torrent.uploaded)} (🔼 {sizeof_fmt(torrent.upload_rate)}/s{up_cap})"])
+	ratio_text = decimal(torrent.ratio)
 	if torrent.ratio_limit >= 0:
 		ratio_text += f" {get_text('INFO_RATIO_LIMIT', decimal(f'{torrent.ratio_limit:g}'))}"
-	lines.append(ratio_text)
+	rows.append([get_text("INFO_RATIO"), ratio_text])
 	if torrent.status == TorrentStatus.DOWNLOADING:
-		lines.append(f"{get_text('INFO_ETA')}: {format_eta(torrent.eta)}")
+		rows.append([get_text("INFO_ETA"), format_eta(torrent.eta)])
 	# While seeding, the eta is the time left until the seeding limit stops it
 	seeding_left = torrent.eta if torrent.status == TorrentStatus.SEEDING else -1
 	if torrent.seeding_time > 0 or seeding_left >= 0:
-		seeding_text = f"{get_text('INFO_SEEDING_TIME')}: {format_eta(torrent.seeding_time)}"
+		seeding_text = format_eta(torrent.seeding_time)
 		if torrent.seeding_time_limit > 0:
 			seeding_text += f" {get_text('INFO_SEEDING_TIME_LIMIT', format_eta(torrent.seeding_time_limit))}"
 		if seeding_left >= 0:
 			seeding_text += f" {get_text('INFO_SEEDING_LEFT', format_eta(seeding_left))}"
-		lines.append(seeding_text)
+		rows.append([get_text("INFO_SEEDING_TIME"), seeding_text])
 	if torrent.swarm_seeders >= 0 and torrent.swarm_leechers >= 0:
 		# The swarm can never be smaller than what we are connected to
 		peers_detail = get_text("INFO_PEERS_DETAIL_SWARM",
@@ -1491,7 +1497,7 @@ def build_detail(torrent_id, filter_key, page, refreshing=False):
 			torrent.leechers, max(torrent.swarm_leechers, torrent.leechers))
 	else:
 		peers_detail = get_text("INFO_PEERS_DETAIL", torrent.seeders, torrent.leechers)
-	lines.append(f"{get_text('INFO_PEERS')}: {torrent.peers} {peers_detail}")
+	rows.append([get_text("INFO_PEERS"), f"{torrent.peers} {peers_detail}"])
 	if torrent.trackers:
 		tracker_text = html.escape(torrent.trackers[0])
 		if len(torrent.trackers) > 1:
@@ -1501,35 +1507,32 @@ def build_detail(torrent_id, filter_key, page, refreshing=False):
 		# Transmission also turns it into the error of the torrent, shown below
 		if torrent.tracker_error and torrent.tracker_error != torrent.error_message:
 			tracker_text += f" · ⚠️ <code>{html.escape(torrent.tracker_error)}</code>"
-		lines.append(f"{get_text('INFO_TRACKER')}: {tracker_text}")
+		rows.append([get_text("INFO_TRACKER"), tracker_text])
 	if client.supports_categories:
-		category_text = html.escape(torrent.category) if torrent.category else get_text("CATEGORY_NONE")
-		lines.append(f"{get_text('INFO_CATEGORY')}: {category_text}")
-	lines.append(f"{get_text('INFO_DIR')}: <code>{html.escape(torrent.download_dir)}</code>")
+		rows.append([get_text("INFO_CATEGORY"), html.escape(torrent.category) if torrent.category else get_text("CATEGORY_NONE")])
+	rows.append([get_text("INFO_DIR"), rich_text.copyable(torrent.download_dir)])
+	for key, date in (("INFO_ADDED", torrent.added_date), ("INFO_COMPLETED", torrent.completed_date)):
+		if date and torrent.added_date:
+			rows.append([get_text(key), moment(min(date, time.time()))])
+	lines = [f"<h3>{html.escape(torrent.name)}</h3>", rich_text.table(rows)]
 	if client.supports_categories and torrent.auto_managed:
 		lines.append(get_text("INFO_AUTO_MANAGED"))
 	elif client.supports_categories and category_save_path(torrent.category) not in ("", torrent.download_dir.rstrip("/")):
 		lines.append(get_text("INFO_CATEGORY_IGNORED"))
-	if torrent.added_date:
-		added = datetime.fromtimestamp(torrent.added_date).strftime("%Y-%m-%d %H:%M")
-		added_text = f"{get_text('INFO_ADDED')}: {added}"
-		if torrent.completed_date:
-			completed = datetime.fromtimestamp(torrent.completed_date).strftime("%Y-%m-%d %H:%M")
-			added_text += f" · {get_text('INFO_COMPLETED', completed)}"
-		lines.append(added_text)
 	if torrent.error_message:
 		lines.append(f"{get_text('INFO_ERROR')}: <code>{html.escape(torrent.error_message)}</code>")
 	pending_lines = pending_detail_lines(torrent)
 	lines += pending_lines
 	show_files = has_browsable_files(torrent)
 	if show_files:
-		lines.append("")
-		lines.append(f"<b>{get_text('INFO_FILES')} ({len(torrent.files)}):</b>")
-		for path, size, _ in torrent.files[:10]:
-			skipped = " ⏭️" if torrent.file_priorities.get(path) == FILE_SKIP else ""
-			lines.append(f"• <code>{html.escape(path)}</code> ({sizeof_fmt(size)}){skipped}")
-		if len(torrent.files) > 10:
-			lines.append(get_text("INFO_AND_MORE_FILES", len(torrent.files) - 10))
+		# Without the folder of the torrent, which is its name and all of them have
+		root = torrent_root(torrent)
+		title, listed = get_text("INFO_FILES", len(torrent.files)), rich_text.bullets(
+			f"<code>{html.escape(path[len(root):].lstrip('/'))}</code> ({sizeof_fmt(size)}){' ⏭️' if torrent.file_priorities.get(path) == FILE_SKIP else ''}"
+			for path, size, _ in torrent.files[:MAX_DETAIL_FILES])
+		if len(torrent.files) > MAX_DETAIL_FILES:
+			listed += "\n" + get_text("INFO_AND_MORE_FILES", len(torrent.files) - MAX_DETAIL_FILES)
+		lines += ["", rich_text.folded(title, listed) if len(torrent.files) > LISTED_IN_SIGHT else f"<h4>{title}</h4>\n{listed}"]
 	lines.append("")
 	lines.append(live_footer(refreshing))
 
@@ -1899,9 +1902,9 @@ def apply_full_plan(torrent_id, files, folders):
 
 
 def rename_count_text(files, folders):
-	"""'3 folder(s) and 40 file(s)', or just the files when no folder is involved"""
+	"""'1 folder and 40 files', or just one of them when there is none of the other"""
 	if folders:
-		return get_text("RENAME_COUNT_FOLDERS", folders, files)
+		return get_text("RENAME_COUNT_FOLDERS", folders, files) if files else get_text("RENAME_COUNT_ONLY_FOLDERS", folders)
 	return get_text("RENAME_COUNT_FILES", files)
 
 
@@ -1965,14 +1968,14 @@ def wanted_files_line(torrent, folder=""):
 	return get_text("FILES_WANTED", len(wanted), len(paths), sizeof_fmt(sum(size for _, size in wanted)))
 
 
-def file_download_lines(priority):
+def file_download_table_rows(priority):
 	"""Whether a file is downloaded and, when it is, with which priority"""
 	if priority == FILE_SKIP:
-		return [get_text("FILE_SKIPPED")]
-	lines = [get_text("FILE_DOWNLOADED")]
+		return [[get_text("FILE_DOWNLOAD"), get_text("FILE_SKIPPED")]]
+	rows = [[get_text("FILE_DOWNLOAD"), get_text("FILE_DOWNLOADED")]]
 	if len(download_priorities()) > 1:
-		lines.append(get_text("FILE_PRIORITY", priority_label(priority)))
-	return lines
+		rows.append([get_text("FILE_PRIORITY"), priority_label(priority)])
+	return rows
 
 
 def file_download_rows(priority, set_call):
@@ -2012,15 +2015,16 @@ def build_folder_priority(torrent, folder, ctx_id, folder_index, file_page):
 	paths = files_inside(torrent, folder)
 	wanted = [path for path in paths if file_priority(torrent, path) != FILE_SKIP]
 	name = file_basename(folder) if folder else torrent.name
-	lines = [get_text("FOLDER_PRIORITY_TITLE", html.escape(name), len(paths)), ""]
-	lines.append(get_text("FOLDER_WANTED_COUNT", len(wanted), len(paths) - len(wanted)))
+	lines = [get_text("FOLDER_PRIORITY_TITLE", html.escape(name), len(paths))]
+	rows = [[get_text("FOLDER_WANTED"), len(wanted)], [get_text("FOLDER_SKIPPED"), len(paths) - len(wanted)]]
 	levels = {file_priority(torrent, path) for path in wanted}
 	if wanted and len(download_priorities()) > 1:
 		counts = [(level, sum(1 for path in wanted if file_priority(torrent, path) == level)) for level in download_priorities()]
-		lines.append(get_text("FOLDER_PRIORITY_NOW", " · ".join(
-			priority_label(level) if len(levels) == 1 else f"{priority_label(level)}: {count}" for level, count in counts if count)))
-		lines.append("")
-		lines.append(get_text("FOLDER_PRIORITY_HINT"))
+		rows.append([get_text("FILE_PRIORITY"), " · ".join(
+			priority_label(level) if len(levels) == 1 else f"{priority_label(level)}: {count}" for level, count in counts if count)])
+		lines += [rich_text.table(rows), get_text("FOLDER_PRIORITY_HINT")]
+	else:
+		lines.append(rich_text.table(rows))
 	if len(wanted) < len(paths) and client.skipped_files_in_size:
 		lines.append("")
 		lines.append(get_text("FOLDER_SKIPPED_IN_SIZE"))
@@ -2044,6 +2048,15 @@ def build_folder_priority(torrent, folder, ctx_id, folder_index, file_page):
 	return "\n".join(lines), markup
 
 
+def folder_figures(torrent, folder):
+	"""How much there is of a folder and its size, for its row: the share is
+	the one of the files that are downloaded, none when none is"""
+	inside = [(path, size, completed) for path, size, completed in torrent.files if is_inside(path, folder)]
+	wanted = [(size, completed) for path, size, completed in inside if not client.file_priority_levels or file_priority(torrent, path) != FILE_SKIP]
+	share = share_text(file_progress(sum(size for size, _ in wanted), sum(completed or 0 for _, completed in wanted))) if wanted else "-"
+	return share, sizeof_fmt(sum(size for _, size, _ in inside))
+
+
 def build_files(ctx_id, torrent_id, filter_key, page, folder_index, file_page, refreshing=False):
 	torrent = client.get_torrent(torrent_id)
 	if torrent is None:
@@ -2065,13 +2078,17 @@ def build_files(ctx_id, torrent_id, filter_key, page, folder_index, file_page, r
 	if wanted_line:
 		text += f"\n{wanted_line}"
 
+	# A table opened by its names, with the same buttons in the keyboard, as in
+	# the list of torrents
 	markup = InlineKeyboardMarkup(row_width=1)
+	rows = []
 	start = file_page * FILES_PER_PAGE
 	for kind, index in entries[start:start + FILES_PER_PAGE]:
 		if kind == "folder":
-			markup.add(InlineKeyboardButton(
-				f"📁 {truncate(file_basename(folders[index]))}",
-				callback_data=build_call("files", ctx_id, folder_ref(folders, index), 0)))
+			name = file_basename(folders[index])
+			call = build_call("files", ctx_id, folder_ref(folders, index), 0)
+			rows.append([f"📁 {rich_text.button(truncate(spaced_name(name)), call)}", *folder_figures(torrent, folders[index])])
+			markup.add(InlineKeyboardButton(f"📁 {truncate(name)}", callback_data=call))
 		else:
 			path = torrent.files[index][0]
 			icon = "🎬" if is_video_file(path) else ("💬" if is_subtitle_file(path) else "📄")
@@ -2082,9 +2099,9 @@ def build_files(ctx_id, torrent_id, filter_key, page, folder_index, file_page, r
 			share = file_progress(size, completed)
 			skipped = client.file_priority_levels and file_priority(torrent, path) == FILE_SKIP
 			progress = f" {share:.0f}%" if share < 100 and not skipped else ""
-			markup.add(InlineKeyboardButton(
-				f"{mark}{icon}{progress} {truncate(file_basename(path))}",
-				callback_data=file_call("file", ctx_id, folder_index, file_page, index, path)))
+			call = file_call("file", ctx_id, folder_index, file_page, index, path)
+			rows.append([f"{mark}{icon} {rich_text.button(truncate(spaced_name(file_basename(path))), call)}", "-" if skipped else share_text(share), sizeof_fmt(size)])
+			markup.add(InlineKeyboardButton(f"{mark}{icon}{progress} {truncate(file_basename(path))}", callback_data=call))
 
 	if pages > 1:
 		markup.row(*pagination_row(file_page, pages, "files", ctx_id, folder_index))
@@ -2104,7 +2121,7 @@ def build_files(ctx_id, torrent_id, filter_key, page, folder_index, file_page, r
 	files_plan, folders_plan, _ = build_full_plan(torrent, within=folder) if client.supports_rename else ([], [], [])
 	if files_plan or folders_plan:
 		markup.row(InlineKeyboardButton(get_text("BUTTON_FILES_RENAME_ALL"), callback_data=build_call("filesAll", ctx_id, folder_index, file_page), style=STYLE_SUGGESTED))
-	text += f"\n\n{live_footer(refreshing)}"
+	text += f"\n{rich_text.table(rows, figures=True)}\n{live_footer(refreshing)}"
 	markup.row(*live_buttons(refreshing, build_call("files", ctx_id, folder_index, file_page),
 		InlineKeyboardButton(get_text("BUTTON_BACK"), callback_data=build_call("info", torrent_id, filter_key, page)),
 		InlineKeyboardButton(get_text("BUTTON_CLOSE"), callback_data=build_call("cerrar")),
@@ -2192,20 +2209,20 @@ def file_completed(torrent, path):
 
 
 def build_file_detail(torrent, path, size, ctx_id, folder_index, file_page, file_index, refreshing=False):
-	lines = [f"<b>{html.escape(file_basename(path))}</b>", ""]
-	folder = file_folder(path)
-	if folder:
-		lines.append(f"{get_text('INFO_DIR')}: <code>{html.escape(folder)}</code>")
-	lines.append(f"{get_text('INFO_SIZE')}: {sizeof_fmt(size)}")
 	completed = file_completed(torrent, path)
-	lines.append(get_text("FILE_PROGRESS", decimal(f"{file_progress(size, completed):.1f}"), sizeof_fmt(completed), sizeof_fmt(size)))
+	rows = [[get_text("INFO_SIZE"), sizeof_fmt(size)],
+			[get_text("INFO_PROGRESS"), get_text("FILE_PROGRESS", decimal(f"{file_progress(size, completed):.1f}"), sizeof_fmt(completed), sizeof_fmt(size))]]
 
 	markup = InlineKeyboardMarkup(row_width=1)
 	if client.file_priority_levels:
 		priority = file_priority(torrent, path)
-		lines.extend(file_download_lines(priority))
+		rows += file_download_table_rows(priority)
 		for row in file_download_rows(priority, file_call("filePrio", ctx_id, folder_index, file_page, file_index, path)):
 			markup.row(*row)
+	folder = file_folder(path)
+	if folder:
+		rows.append([get_text("INFO_DIR"), rich_text.copyable(folder)])
+	lines = [f"<h3>{html.escape(file_basename(path))}</h3>", rich_text.table(rows)]
 	suggested = suggest_for_file(torrent, path) if client.supports_rename else None
 	if suggested:
 		lines.append("")
@@ -2348,15 +2365,20 @@ def apply_torrent_rename(torrent, suggested, files_plan, folders_plan):
 	return "\n".join(lines)
 
 
-def build_plan_preview(plan, folders=()):
-	"""Lines old -> new of a rename plan, the folders first and by path"""
+def build_plan_preview(plan, folders=(), whole=False):
+	"""A list of the renames of a plan, each name over the one it gets, the
+	folders first and by path. A long one shows how it starts and folds the
+	rest, but for whole, which is for one that is folded already"""
 	entries = [("📁 ", old, new) for old, new in sorted(folders, key=lambda f: f[0].lower())]
 	entries += [("", old, new) for old, new in plan]
 	shown = entries[:MAX_PLAN_PREVIEW_LINES]
-	lines = [f"• {icon}<code>{html.escape(file_basename(old))}</code> → <code>{html.escape(new)}</code>" for icon, old, new in shown]
-	if len(entries) > len(shown):
-		lines.append(get_text("INFO_AND_MORE_FILES", len(entries) - len(shown)))
-	return "\n".join(lines)
+	items = [f"{icon}<code>{html.escape(file_basename(old))}</code>\n→ <code>{html.escape(new)}</code>" for icon, old, new in shown]
+	cut = "\n" + get_text("INFO_AND_MORE_FILES", len(entries) - len(shown)) if len(entries) > len(shown) else ""
+	# Folding a single one would take as much room as showing it
+	if whole or len(items) <= LISTED_IN_SIGHT + 1:
+		return rich_text.bullets(items) + cut
+	return (rich_text.bullets(items[:LISTED_IN_SIGHT]) + "\n"
+			+ rich_text.folded(get_text("INFO_AND_MORE_FILES", len(entries) - LISTED_IN_SIGHT), rich_text.bullets(items[LISTED_IN_SIGHT:]) + cut))
 
 
 # ---------------------------------------------------------------------------
@@ -2372,11 +2394,10 @@ def build_trackers_menu():
 	if not counts:
 		text += f"\n\n{get_text('TRACKERS_EMPTY')}"
 	markup = InlineKeyboardMarkup(row_width=1)
+	rows = []
 	for tracker, count in counts.most_common(MAX_TRACKER_BUTTONS):
-		ctx_id = new_tracker_context(tracker)
-		markup.add(InlineKeyboardButton(
-			f"🌐 {truncate(tracker)} ({count})",
-			callback_data=build_call("list", f"t{ctx_id}", 0)))
+		opened_by_name(markup, rows, "🌐", tracker, mover_count(count), build_call("list", f"t{new_tracker_context(tracker)}", 0))
+	text += f"\n{rich_text.table(rows, figures=True)}"
 	markup.row(
 		InlineKeyboardButton(get_text("BUTTON_BACK"), callback_data=build_call("dashboard")),
 		InlineKeyboardButton(get_text("BUTTON_CLOSE"), callback_data=build_call("cerrar")),
@@ -2431,17 +2452,16 @@ def build_categories_menu(page=0):
 	pages = max(1, math.ceil(len(categories) / CATEGORIES_PER_PAGE))
 	page = max(0, min(int(page), pages - 1))
 	start = page * CATEGORIES_PER_PAGE
+	rows = []
 	for name, save_path in categories[start:start + CATEGORIES_PER_PAGE]:
-		label = f"🏷️ {truncate(name)} ({counts.get(name, 0)})"
-		markup.add(InlineKeyboardButton(label, callback_data=build_call("list", f"c{new_category_context(name)}", 0)))
-	if pages > 1:
-		markup.row(*pagination_row(page, pages, "categories"))
+		opened_by_name(markup, rows, "🏷️", name, mover_count(counts.get(name, 0)), build_call("list", f"c{new_category_context(name)}", 0))
 	# Torrents with no category are invisible in the list above and are exactly
 	# the ones a user organizing by category needs to find
 	if counts.get("", 0):
-		markup.add(InlineKeyboardButton(
-			f"🚫 {get_text('CATEGORY_NONE')} ({counts['']})",
-			callback_data=build_call("list", f"c{new_category_context('')}", 0)))
+		opened_by_name(markup, rows, "🚫", get_text("CATEGORY_NONE"), mover_count(counts[""]), build_call("list", f"c{new_category_context('')}", 0))
+	text += f"\n{rich_text.table(rows, figures=True)}"
+	if pages > 1:
+		markup.row(*pagination_row(page, pages, "categories"))
 	markup.row(
 		InlineKeyboardButton(get_text("BUTTON_BACK"), callback_data=build_call("dashboard")),
 		InlineKeyboardButton(get_text("BUTTON_CLOSE"), callback_data=build_call("cerrar")),
@@ -2565,15 +2585,14 @@ def speed_limit_text(kbps):
 def build_ratio_screen(torrent, filter_key, page):
 	"""The limits of a single torrent: until which ratio it keeps seeding and
 	how fast it may download and upload, whatever the manager supports"""
-	lines = [get_text("LIMITS_TITLE", html.escape(torrent.name)), ""]
+	rows = []
 	nav_ctx = new_nav_context(torrent.id, filter_key, page)
 	markup = InlineKeyboardMarkup()
 	if client.supports_ratio_limit:
-		lines.append(f"{get_text('INFO_RATIO')}: {decimal(torrent.ratio)}")
-		lines.append(get_text("RATIO_LIMIT_NOW", ratio_limit_label(torrent)))
+		rows += [[get_text("INFO_RATIO"), decimal(torrent.ratio)], [get_text("LIMIT_LABEL"), ratio_limit_label(torrent)]]
 	if client.supports_torrent_speed_limit:
-		lines.append(get_text("LIMITS_DOWN", speed_limit_text(torrent.download_limit)))
-		lines.append(get_text("LIMITS_UP", speed_limit_text(torrent.upload_limit)))
+		rows += [[get_text("LIMITS_DOWN"), speed_limit_text(torrent.download_limit)], [get_text("LIMITS_UP"), speed_limit_text(torrent.upload_limit)]]
+	lines = [get_text("LIMITS_TITLE", html.escape(torrent.name)), rich_text.table(rows)]
 	if client.supports_ratio_limit:
 		lines += ["", get_text("RATIO_HINT")]
 		selected = {RATIO_MODE_GLOBAL: "g", RATIO_MODE_NONE: "n", RATIO_MODE_TORRENT: "v"}.get(torrent.ratio_limit_mode, "")
@@ -2796,13 +2815,13 @@ def build_tracker_rule_screen(tracker, back_filter="", done=None):
 	lines = []
 	if done:
 		lines += [done, ""]
-	lines += [get_text("TRACKER_LIMITS_RULE_TITLE", html.escape(tracker)), get_text("TRACKER_LIMITS_COUNT", count), ""]
+	rows = []
 	if client.supports_ratio_limit:
-		lines.append(get_text("TRACKER_LIMITS_RATIO", tracker_rule_ratio_label(shown["ratio"])))
+		rows.append([get_text("LIMIT_LABEL"), tracker_rule_ratio_label(shown["ratio"])])
 	if client.supports_torrent_speed_limit:
-		lines.append(get_text("LIMITS_DOWN", speed_limit_text(shown["down"])))
-		lines.append(get_text("LIMITS_UP", speed_limit_text(shown["up"])))
-	lines += ["", get_text("TRACKER_LIMITS_RULE_HELP")]
+		rows += [[get_text("LIMITS_DOWN"), speed_limit_text(shown["down"])], [get_text("LIMITS_UP"), speed_limit_text(shown["up"])]]
+	lines += [get_text("TRACKER_LIMITS_RULE_TITLE", html.escape(tracker)), get_text("TRACKER_LIMITS_COUNT", count), rich_text.table(rows),
+			get_text("TRACKER_LIMITS_RULE_HELP")]
 	markup = InlineKeyboardMarkup()
 	if client.supports_ratio_limit:
 		ratio = shown["ratio"]
@@ -2849,9 +2868,10 @@ def build_tracker_rule_pick():
 	if not counts:
 		text += f"\n\n{get_text('TRACKERS_EMPTY')}"
 	markup = InlineKeyboardMarkup(row_width=1)
+	rows = []
 	for tracker, count in counts.most_common(MAX_TRACKER_BUTTONS):
-		markup.add(InlineKeyboardButton(f"🌐 {truncate(tracker)} ({count})",
-										callback_data=build_call("tlRule", tracker_limits.tracker_key(tracker))))
+		opened_by_name(markup, rows, "🌐", tracker, mover_count(count), build_call("tlRule", tracker_limits.tracker_key(tracker)))
+	text += f"\n{rich_text.table(rows, figures=True)}"
 	return text, settings_nav(markup, back=settings_call("tlimits"))
 
 
@@ -2862,14 +2882,16 @@ def build_settings_tracker_limits(page=0):
 	trackers = sorted(current)
 	pages = max(1, math.ceil(len(trackers) / TRACKER_RULES_PER_PAGE))
 	page = max(0, min(int(page), pages - 1))
-	lines = [get_text("SETTINGS_TRACKER_LIMITS_TITLE"), "", get_text("SETTINGS_TRACKER_LIMITS_HELP")]
+	lines = [get_text("SETTINGS_TRACKER_LIMITS_TITLE"), "", settings_help(get_text("SETTINGS_TRACKER_LIMITS_HELP"), bool(current))]
 	if not current:
 		lines += ["", get_text("TRACKER_LIMITS_EMPTY")]
 	markup = InlineKeyboardMarkup(row_width=1)
+	rows = []
 	start = page * TRACKER_RULES_PER_PAGE
 	for tracker in trackers[start:start + TRACKER_RULES_PER_PAGE]:
-		markup.add(InlineKeyboardButton(f"🌐 {truncate(tracker, 28)} · {tracker_rule_summary(current[tracker])}",
-										callback_data=build_call("tlRule", tracker_limits.tracker_key(tracker))))
+		summary = tracker_rule_summary(current[tracker])
+		opened_by_name(markup, rows, "🌐", tracker, summary, build_call("tlRule", tracker_limits.tracker_key(tracker)), label=f"🌐 {truncate(tracker, 28)} · {summary}")
+	lines.append(rich_text.table(rows, figures=True))
 	if pages > 1:
 		markup.row(*pagination_row(page, pages, "tlPage"))
 	markup.add(InlineKeyboardButton(get_text("BUTTON_TRACKER_LIMITS_ADD"), callback_data=build_call("tlAdd")))
@@ -3375,25 +3397,31 @@ SERIES_COMMANDS = ("serMove", "serDrop", "serUndo", "serKeep")
 ADD_REPLACE_COMMANDS = ("addRep", "addRepNo")
 
 
+def starts_as(block, text_key):
+	"""Whether a block of a message is the text of that key, whatever tags it
+	has: the ones sent by an older version had others"""
+	start = rich_text.without_tags(get_text(text_key).split("$", 1)[0]).strip()
+	return bool(start) and rich_text.without_tags(block).startswith(start)
+
+
 def without_series_block(message_html):
 	"""The add message without its block about the series folder (the text
 	of the buttons being pressed), read back from what Telegram shows"""
-	message_html = message_html or ""
-	cut = -1
-	for key in SERIES_BLOCK_KEYS:
-		prefix = get_text(key).split("$", 1)[0]
-		if prefix:
-			cut = max(cut, message_html.rfind(f"\n\n{prefix}"))
-	return message_html[:cut] if cut >= 0 else message_html
+	blocks = (message_html or "").split("\n\n")
+	for index in range(len(blocks) - 1, 0, -1):
+		if any(starts_as(blocks[index], key) for key in SERIES_BLOCK_KEYS):
+			return "\n\n".join(blocks[:index])
+	return message_html or ""
 
 
-_DIR_LINE = re.compile(r"📂 <code>[^<]*</code>")
+# In a row of its table, which in a plain message is a line, or as an older version wrote it
+_DIR_LINE = re.compile(r"(📂 (?:[^<]*</td><td>|[^<\n]*: )?<code>)[^<]*(?=</code>)")
 
 
 def with_dir_line(message_html, new_dir):
-	"""The add message with its 📂 line pointing at new_dir: the message
-	always tells where the torrent is, never how it got there"""
-	return _DIR_LINE.sub(lambda _match: f"📂 <code>{html.escape(new_dir, quote=False)}</code>", message_html, count=1)
+	"""The add message with its folder being new_dir: the message always
+	tells where the torrent is, never how it got there"""
+	return _DIR_LINE.sub(lambda match: match.group(1) + html.escape(new_dir, quote=False), message_html, count=1)
 
 
 def place_series_from_message(chat_id, message_id, message_html, torrent_id, dir_id, kept=None):
@@ -3594,6 +3622,12 @@ def settings_nav(markup, back=None):
 	return markup
 
 
+def settings_help(text, in_use):
+	"""What a setting is for: in sight until it is in use, and folded from
+	then on, when what matters is how it is"""
+	return rich_text.folded(get_text("HELP_FOLDED"), text) if in_use else text
+
+
 def toggle_button(setting_key, text_key, prefix=""):
 	return option_button(f"{prefix}{get_text(text_key)}", bot_settings.get(setting_key), build_call("toggleSetting", setting_key))
 
@@ -3686,15 +3720,14 @@ def build_settings_speed():
 	markup = InlineKeyboardMarkup(row_width=1)
 	if client.supports_alt_speed:
 		turtle = settings["alt_speed_enabled"]
-		lines += ["", get_text("SETTINGS_ALT_SPEED", get_text("ENABLED") if turtle else get_text("DISABLED"),
-							speed_text(settings["alt_speed_down"]), speed_text(settings["alt_speed_up"]))]
+		lines += ["", get_text("SETTINGS_ALT_SPEED", get_text("ENABLED") if turtle else get_text("DISABLED")),
+				rich_text.table([[get_text(key), limit_text(settings[f"speed_limit_{direction}"], settings[f"speed_limit_{direction}_enabled"]),
+								speed_text(settings[f"alt_speed_{direction}"])] for key, direction in (("LIMITS_DOWN", "down"), ("LIMITS_UP", "up"))],
+								header=["", get_text("SPEED_COLUMN_NORMAL"), get_text("SPEED_COLUMN_TURTLE")])]
 		markup.add(option_button(get_text("BUTTON_TOGGLE_ALT_SPEED"), turtle, build_call("toggleAltSpeed")))
 		if turtle:
-			# The limits in force are the ones seen and changed: with the
-			# turtle on, its own. The usual ones are told, they come back with it off
-			usual = get_text("SPEED_VALUE_LIMITS", limit_text(settings["speed_limit_down"], settings["speed_limit_down_enabled"]),
-							limit_text(settings["speed_limit_up"], settings["speed_limit_up_enabled"]))
-			lines.append(get_text("SETTINGS_ALT_SPEED_RULES", usual))
+			# The limits in force are the ones changed: with the turtle on, its own
+			lines.append(get_text("SETTINGS_ALT_SPEED_RULES"))
 			markup.add(InlineKeyboardButton(get_text("SETTINGS_TURTLE_DOWN_LIMIT", limit_text(settings["alt_speed_down"], True)),
 											callback_data=settings_call("turtleDown")))
 			markup.add(InlineKeyboardButton(get_text("SETTINGS_TURTLE_UP_LIMIT", limit_text(settings["alt_speed_up"], True)),
@@ -3864,7 +3897,7 @@ def build_settings_replace():
 	minimum = replace_min_days()
 	scheduled = len(pending_replaces.entries())
 	lines = [get_text("SETTINGS_REPLACE_TITLE"), "",
-			get_text("SETTINGS_REPLACE_HELP") + (get_text("SETTINGS_REPLACE_HELP_NAME") if client.supports_rename else ""), ""]
+			settings_help(get_text("SETTINGS_REPLACE_HELP") + (get_text("SETTINGS_REPLACE_HELP_NAME") if client.supports_rename else ""), replace_enabled()), ""]
 	markup = InlineKeyboardMarkup()
 	markup.row(toggle_button("replace_enabled", "BUTTON_SETTING_REPLACE_ENABLED"))
 	if not replace_enabled():
@@ -3905,6 +3938,7 @@ def build_settings_scheduled():
 	help_key = "SETTINGS_SCHEDULED_EMPTY" if not pending else "SETTINGS_SCHEDULED_HELP" if replace_enabled() else "SETTINGS_SCHEDULED_HELP_OFF"
 	lines = [get_text("SETTINGS_SCHEDULED_TITLE"), "", get_text(help_key)]
 	markup = InlineKeyboardMarkup(row_width=1)
+	items = []
 	listed = list(pending.items())[:SCHEDULED_LISTED]
 	drop_ctx = new_action_context("s", ids=[new_id for new_id, _ in listed]) if listed else None
 	for index, (new_id, entry) in enumerate(listed):
@@ -3919,10 +3953,12 @@ def build_settings_scheduled():
 		except TorrentClientError as e:
 			debug(f"Cannot tell when {entry['new_name']} replaces what it is scheduled to: {e}")
 		old_names = names_text([truncate(old_name, 60) for old_name in entry["old_names"].values()])
-		item = get_text("SCHEDULED_ITEM", index + 1, html.escape(truncate(name, 60)), old_names)
-		lines += ["", f"{item} · {when}" if when else item]
+		item = get_text("SCHEDULED_ITEM", html.escape(truncate(name, 60)), old_names)
+		items.append(f"{item} · {when}" if when else item)
 		markup.add(InlineKeyboardButton(get_text("BUTTON_SCHEDULED_CANCEL", index + 1, truncate(name, 28)),
 										callback_data=build_call("rpDrop", drop_ctx, index)))
+	if items:
+		lines.append(rich_text.numbered(items))
 	if len(pending) > len(listed):
 		lines += ["", get_text("SCHEDULED_MORE", len(pending) - len(listed))]
 	return "\n".join(lines), settings_nav(markup, back=settings_call("replace"))
@@ -4105,19 +4141,24 @@ def mover_listing(torrents, rule=None, reasons=None):
 		folders = list(dict.fromkeys(entry[0].download_dir for entry in ordered))
 		ordered.sort(key=lambda entry: folders.index(entry[0].download_dir))
 	shown = ordered[:AUTO_MOVER_MAX_LISTED]
-	lines, folder = [], None
+	lines, items, folder = [], [], None
 	for index, (torrent, count, reason) in enumerate(shown):
 		if rule and torrent.download_dir != folder:
 			# From where to where: the torrents are still in the first one
+			if items:
+				lines.append(rich_text.bullets(items))
+				items = []
 			folder = torrent.download_dir
 			target = auto_mover.target_dir(folder, rule["source"], rule["target"])
 			lines.append(f"📁 <code>{html.escape(auto_mover.normalize_dir(folder))}</code> → <code>{html.escape(target or '')}</code>")
-		line = f"• {html.escape(truncate(torrent.name, 60))} ({sizeof_fmt(torrent.total_size)})"
+		item = f"{html.escape(truncate(torrent.name, 60))} ({sizeof_fmt(torrent.total_size)})"
 		if count > 1:
-			line += f" ×{count}"
-		lines.append(line)
+			item += f" ×{count}"
 		if reason and (index + 1 == len(shown) or shown[index + 1][2] != reason):
-			lines.append(f"   <i>{html.escape(truncate(reason, 300))}</i>")
+			item += f"\n<i>{html.escape(truncate(reason, 300))}</i>"
+		items.append(item)
+	if items:
+		lines.append(rich_text.bullets(items))
 	if len(entries) > len(shown):
 		lines.append(get_text("MOVER_AND_MORE", len(entries) - len(shown)))
 	return "\n".join(lines)
@@ -4231,6 +4272,13 @@ def mover_occupied(source):
 	return None if sizes is None else mover_occupied_bytes(sizes)
 
 
+def mover_told(torrents, rule):
+	"""The torrents of a move in its notice, folded when they are many: how
+	many and how big has just been said"""
+	listing = mover_listing(torrents, rule)
+	return rich_text.folded(get_text("MOVER_WHICH"), listing) if len(torrents) > LISTED_IN_SIGHT else listing
+
+
 def mover_job(plan, sent, chat_id, thread_id):
 	"""The move of a plan, in its own thread: orders it, waits for the manager
 	to be done and tells how it went on the notice that announced it. After a
@@ -4254,7 +4302,7 @@ def mover_job(plan, sent, chat_id, thread_id):
 	mover_restart(stopped)
 	blocks = [get_text("SETTINGS_MOVER_TITLE")]
 	if moved:
-		blocks.append(f"{get_text('MOVER_DONE', mover_count(len(moved)), mover_size(moved), source, target)}\n{mover_listing(moved, rule)}")
+		blocks.append(f"{get_text('MOVER_DONE', mover_count(len(moved)), mover_size(moved), source, target)}\n{mover_told(moved, rule)}")
 	not_moved = [torrent for torrent in plan.torrents if str(torrent.id) in failed]
 	if not_moved:
 		blocks.append(f"{get_text('MOVER_FAILED', mover_count(len(not_moved)))}\n{mover_listing(not_moved, reasons=failed)}")
@@ -4335,7 +4383,7 @@ def run_auto_mover(force=False, chat_id=None, thread_id=None, message_id=None):
 	text = "\n\n".join([
 		get_text("SETTINGS_MOVER_TITLE"),
 		f"{get_text('MOVER_MOVING', mover_count(len(plan.torrents)), sizeof_fmt(plan.size), html.escape(rule['source']), html.escape(rule['target']), sizeof_fmt(plan.free), sizeof_fmt(plan.free + plan.size))}"
-		f"\n{mover_listing(plan.torrents, rule)}",
+		f"\n{mover_told(plan.torrents, rule)}",
 		*mover_short_text(plan),
 		get_text("MOVER_MOVING_WAIT")])
 	if message_id and not _edit(chat_id, message_id, text, None)[1]:
@@ -4405,8 +4453,9 @@ def auto_mover_tick():
 		_auto_mover_told[0] = None
 
 
-def mover_skipped_lines(plan):
-	"""Why the torrents of the source that are not moved stay, one line per reason"""
+def mover_skipped_list(plan):
+	"""Why the torrents of the source that are not moved stay, as a list with
+	a line per reason, empty when none stays"""
 	texts = {
 		auto_mover.SKIP_RECENT: lambda count: get_text("MOVER_SKIP_RECENT", mover_count(count), mover_days()),
 		auto_mover.SKIP_UNFINISHED: lambda count: get_text("MOVER_SKIP_UNFINISHED", mover_count(count)),
@@ -4414,7 +4463,7 @@ def mover_skipped_lines(plan):
 		auto_mover.SKIP_MANAGED: lambda count: get_text("MOVER_SKIP_MANAGED", mover_count(count)),
 		auto_mover.SKIP_UNDATED: lambda count: get_text("MOVER_SKIP_UNDATED", mover_count(count)),
 	}
-	return [texts[reason](plan.skipped[reason]) for reason in auto_mover.SKIP_REASONS if plan.skipped.get(reason)]
+	return rich_text.bullets(texts[reason](plan.skipped[reason]) for reason in auto_mover.SKIP_REASONS if plan.skipped.get(reason))
 
 
 def mover_short_text(plan):
@@ -4425,10 +4474,10 @@ def mover_short_text(plan):
 	if plan.free + plan.size >= rule["wanted_free"]:
 		return []
 	wanted, source = sizeof_fmt(rule["wanted_free"]), html.escape(rule["source"])
-	skipped = mover_skipped_lines(plan)
+	skipped = mover_skipped_list(plan)
 	if not skipped:
 		return [get_text("MOVER_SHORT_ALL", wanted, source)]
-	return ["\n".join([get_text("MOVER_SHORT_REST", wanted)] + skipped)]
+	return [f"{get_text('MOVER_SHORT_REST', wanted)}\n{skipped}"]
 
 
 def mover_busy_text(job):
@@ -4454,8 +4503,7 @@ def mover_outcome_text(plan):
 	if plan.outcome == "enough":
 		return get_text("MOVER_ENOUGH", sizeof_fmt(plan.free), source, sizeof_fmt(rule["wanted_free"]))
 	if plan.outcome == "none":
-		lines = [get_text("MOVER_NONE", sizeof_fmt(plan.free), source)] + (mover_skipped_lines(plan) or [get_text("MOVER_NONE_EMPTY")])
-		return "\n".join(lines)
+		return f"{get_text('MOVER_NONE', sizeof_fmt(plan.free), source)}\n{mover_skipped_list(plan) or rich_text.bullets([get_text('MOVER_NONE_EMPTY')])}"
 	if plan.outcome in ("same_disk", "target_full"):
 		# Nothing will be moved: what it would be is told without the room it would leave
 		due = get_text("MOVER_DUE", sizeof_fmt(plan.free), source, mover_count(len(plan.torrents)), sizeof_fmt(plan.size))
@@ -4483,11 +4531,11 @@ def mover_unknown_text():
 	return text
 
 
-def mover_dir_line(text_key, directory, free):
+def mover_dir_row(text_key, directory, free):
 	if not directory:
-		return get_text(text_key, get_text("MOVER_NOT_SET"))
-	line = get_text(text_key, f"<code>{html.escape(directory)}</code>")
-	return f"{line} · {get_text('MOVER_FREE', sizeof_fmt(free))}" if free >= 0 else line
+		return [get_text(text_key), get_text("MOVER_NOT_SET")]
+	shown = rich_text.copyable(directory)
+	return [get_text(text_key), f"{shown} · {get_text('MOVER_FREE', sizeof_fmt(free))}" if free >= 0 else shown]
 
 
 def build_settings_mover():
@@ -4500,13 +4548,15 @@ def build_settings_mover():
 	free = mover_free(rule["source"]) if rule["source"] and asked else -1
 	target_free, target_there = mover_target_free(rule["target"]) if rule["target"] and asked else (-1, True)
 	enabled = auto_mover_enabled()
-	lines = [get_text("SETTINGS_MOVER_TITLE"), "", get_text("SETTINGS_MOVER_HELP"), "",
-			mover_dir_line("MOVER_SOURCE", rule["source"], free),
-			# Not the room of a folder that is not there: it is the one of another
-			mover_dir_line("MOVER_TARGET", rule["target"], target_free if target_there else -1),
-			get_text("MOVER_MIN_FREE", sizeof_fmt(rule["min_free"])),
-			get_text("MOVER_WANTED_FREE", sizeof_fmt(rule["wanted_free"])),
-			get_text("MOVER_DAYS", mover_days()) if rule["min_seconds"] else get_text("MOVER_DAYS_ANY"), ""]
+	lines = [get_text("SETTINGS_MOVER_TITLE"), "", settings_help(get_text("SETTINGS_MOVER_HELP"), configured), "",
+			rich_text.table([
+				mover_dir_row("MOVER_SOURCE", rule["source"], free),
+				# Not the room of a folder that is not there: it is the one of another
+				mover_dir_row("MOVER_TARGET", rule["target"], target_free if target_there else -1),
+				[get_text("MOVER_MIN_FREE"), get_text("MOVER_FREE", sizeof_fmt(rule["min_free"]))],
+				[get_text("MOVER_WANTED_FREE"), get_text("MOVER_FREE", sizeof_fmt(rule["wanted_free"]))],
+				[get_text("MOVER_DAYS"), get_text("MOVER_DAYS_OVER", mover_days()) if rule["min_seconds"] else get_text("MOVER_DAYS_ANY")],
+			])]
 	if not configured:
 		lines.append(get_text("MOVER_NEEDS_DIRS"))
 	elif job:
@@ -4612,15 +4662,17 @@ def build_mover_folder(field):
 	if not choices:
 		return None
 	current = bot_settings.get(MOVER_FIELDS[field][0]) or ""
-	lines = [get_text("MOVER_PICK_SOURCE" if field == "source" else "MOVER_PICK_TARGET"), ""]
+	lines = [get_text("MOVER_PICK_SOURCE" if field == "source" else "MOVER_PICK_TARGET")]
+	items = []
 	markup = InlineKeyboardMarkup()
 	for root, inside in choices:
-		line = f"📁 <code>{html.escape(root)}</code>"
+		item = f"<code>{html.escape(root)}</code>"
 		if inside:
 			shown = ", ".join(html.escape(truncate(sub, 30)) for sub in inside[:3]) + ("…" if len(inside) > 3 else "")
-			line += f"\n   {get_text('MOVER_PICK_INSIDE', shown)}"
-		lines.append(line)
+			item += f"\n{get_text('MOVER_PICK_INSIDE', shown)}"
+		items.append(item)
 		markup.add(option_button(f"📁 {truncate(root, 40)}", root == current, build_call("moverSet", field, get_dir_id(root))))
+	lines.append(rich_text.bullets(items))
 	markup.add(InlineKeyboardButton(get_text("BUTTON_WRITE_DIR"), callback_data=build_call("moverType", field)))
 	return "\n".join(lines), settings_nav(markup, back=settings_call("mover"))
 
@@ -4953,7 +5005,7 @@ def render_templates_menu(chat_id, message_id):
 		get_text("TPL_CURRENT_SEASON", html.escape(template_season)),
 		get_text("TPL_PREVIEW", html.escape(parse_name(TEMPLATE_EXAMPLE_SEASON) or "-")),
 		"",
-		get_text("TPL_FIELDS_HELP"),
+		rich_text.folded(get_text("TPL_FIELDS_TITLE"), get_text("TPL_FIELDS_HELP")),
 	]
 	markup = InlineKeyboardMarkup(row_width=1)
 	markup.add(InlineKeyboardButton(get_text("BUTTON_TPL_EDIT_MOVIE"), callback_data=build_call("tplEdit", "movie")))
@@ -5075,7 +5127,8 @@ def auto_rename_torrent_files(torrent):
 	planned from this snapshot, and a torrent manager that renames in the
 	background (qBittorrent) would still be reporting a mix of old and new
 	paths right after renaming the torrent folder.
-	Returns the preview of what was renamed, or None when nothing was done"""
+	Returns what tells it, folded because the torrent has just been told with
+	its new name, or None when nothing was done"""
 	if not torrent_is_folder(torrent):
 		return None
 	torrent_id = torrent.id
@@ -5089,7 +5142,7 @@ def auto_rename_torrent_files(torrent):
 		warning(f"Auto-rename failed for an item of {torrent.name}: {message}")
 	if not files_done and not folders_done:
 		return None
-	return get_text("ADD_AUTO_RENAMED_FILES", rename_count_text(files_done, folders_done), build_plan_preview(files_plan, folders_plan))
+	return rich_text.folded(get_text("ADD_AUTO_RENAMED_FILES", rename_count_text(files_done, folders_done)), build_plan_preview(files_plan, folders_plan, whole=True))
 
 
 def deferred_auto_rename(torrent_id, original_name, chat_id=None, thread_id=None):
@@ -5133,23 +5186,23 @@ def deferred_auto_rename(torrent_id, original_name, chat_id=None, thread_id=None
 
 
 def auto_rename_lines(torrent, asked=False):
-	"""Auto-renames a torrent whose metadata is already known and returns the
-	lines that tell what was done. asked: the message already asks what to do
-	with the torrent that has its name"""
-	lines = []
+	"""Auto-renames a torrent whose metadata is already known and returns what
+	tells it: (rows for the table of the message, lines under it). asked: the
+	message already asks what to do with the torrent that has its name"""
+	rows, lines = [], []
 	try:
 		# The contents go first, see auto_rename_torrent_files
 		files_renamed = auto_rename_torrent_files(torrent) if bot_settings.get("auto_rename_files") else None
 		renamed, duplicate = auto_rename_torrent(torrent)
 		if renamed:
-			lines.append(get_text("ADD_AUTO_RENAMED", html.escape(renamed)))
+			rows.append([get_text("ADD_AUTO_RENAMED"), f"<b>{html.escape(renamed)}</b>"])
 		if duplicate and not asked:
 			lines.append(replace_hint(duplicate) or get_text("ADD_AUTO_RENAME_DUPLICATE", html.escape(duplicate)))
 		if files_renamed:
 			lines.append(files_renamed)
 	except TorrentClientError as e:
 		warning(f"Auto-rename failed for {torrent.name}: {e}")
-	return lines
+	return rows, lines
 
 
 # ---------------------------------------------------------------------------
@@ -5673,9 +5726,11 @@ def replace_wait(olds, entry=None):
 	return wait, stalled
 
 
-def replace_when(new, olds, entry=None, short=False):
+def replace_when(new, olds, entry=None, short=False, lasting=False):
 	"""When new replaces olds, in words, and whether that is now. short leaves
-	out the reason for the wait, for the line of a torrent screen"""
+	out the reason for the wait, for the line of a torrent screen. lasting is
+	for a notice, still there once that moment is gone: with the date, as a
+	countdown would end up saying it was two days ago"""
 	wait, stalled = replace_wait(olds, entry)
 	if not replace_enabled():
 		return get_text("REPLACE_WHEN_PAUSED"), False
@@ -5687,10 +5742,13 @@ def replace_when(new, olds, entry=None, short=False):
 		return get_text("REPLACE_WHEN_DOWNLOADED"), False
 	if wait <= 0:
 		return get_text("REPLACE_WHEN_NOW"), True
-	if short:
-		text = get_text("REPLACE_WHEN_IN", format_eta(wait))
-	else:
-		text = get_text("REPLACE_WHEN_IN_WHY", format_eta(wait), days_text(replace_min_days()))
+	text = get_text("REPLACE_WHEN_IN", format_eta(wait))
+	if not stalled:
+		# Counted down by the app, to the minute so it is the same moment on
+		# every repaint. Not while that time is not going by
+		text = moment(math.ceil((time.time() + wait) / 60) * 60, text, lasting)
+	if not short:
+		text = get_text("REPLACE_WHEN_IN_WHY", text, days_text(replace_min_days()))
 	if stalled:
 		text += get_text("REPLACE_WHEN_STALLED")
 	return text, False
@@ -5745,7 +5803,7 @@ def replace_later_hint(torrent, previous, entry=None):
 
 def replace_scheduled_text(torrent, previous, entry):
 	"""Tells that a replacement is written down, and when it will be done"""
-	when, _ = replace_when(torrent, previous, entry)
+	when, _ = replace_when(torrent, previous, entry, lasting=True)
 	return f"{get_text('REPLACE_SCHEDULED', names_text([t.name for t in previous]), when)}\n{replace_later_hint(torrent, previous, entry)}"
 
 
@@ -6271,9 +6329,16 @@ def size_and_dir(torrent):
 	return get_text("TORRENT_WHERE", html.escape(torrent.download_dir or ""), sizeof_fmt(torrent.total_size))
 
 
+def where_rows(download_dir, size):
+	"""The same in the table of a notice. A magnet has no size until its
+	metadata arrives"""
+	rows = [[get_text("INFO_DIR"), rich_text.copyable(download_dir or "")]]
+	return rows + [[get_text("INFO_SIZE"), sizeof_fmt(size)]] if size and size > 0 else rows
+
+
 def completed_text(torrent):
 	"""The completion notice, before whatever goes with it"""
-	return f"{get_text('NOTIFY_COMPLETED', html.escape(torrent.name or ''))}\n{size_and_dir(torrent)}"
+	return f"{get_text('NOTIFY_COMPLETED', html.escape(torrent.name or ''))}\n{rich_text.table(where_rows(torrent.download_dir, torrent.total_size))}"
 
 
 def replace_offer(torrent, suggested, previous=None):
@@ -6367,10 +6432,9 @@ def close_add_question(torrent_id):
 def with_replace_block(message_html, text):
 	"""The add message with its question about replacing changed for text, or
 	taken out without one"""
-	mark = get_text("ADD_REPLACE_OFFER").split("$", 1)[0].strip()
 	blocks = (message_html or "").split("\n\n")
-	if any(block.startswith(mark) for block in blocks):
-		blocks = [text if block.startswith(mark) else block for block in blocks]
+	if any(starts_as(block, "ADD_REPLACE_OFFER") for block in blocks):
+		blocks = [text if starts_as(block, "ADD_REPLACE_OFFER") else block for block in blocks]
 	else:
 		blocks.append(text)
 	return "\n\n".join(block for block in blocks if block)
@@ -6722,19 +6786,16 @@ def added_message(torrent, chat_id=None, thread_id=None, download_dir=None, cate
 	# With a category the directory is not known until the manager has resolved
 	# it, so the one it reports back is the only accurate one
 	download_dir = torrent.download_dir or download_dir or ""
-	lines = [get_text("ADD_OK", html.escape(torrent.name), html.escape(download_dir))]
-	if note:
-		lines.append(note)
-	# A magnet has no size until its metadata arrives
-	if torrent.total_size and torrent.total_size > 0:
-		lines.append(get_text("ADD_OK_SIZE", sizeof_fmt(torrent.total_size)))
+	rows, lines = where_rows(download_dir, torrent.total_size), [note] if note else []
 	if category:
-		lines.append(get_text("ADD_OK_CATEGORY", html.escape(category)))
+		rows.append([get_text("INFO_CATEGORY"), html.escape(category)])
 	# Looked for before the rename, which may give the torrent its new name
 	offer, offer_markup = add_replace_offer(torrent)
 	if auto_rename_enabled():
 		if torrent.files:
-			lines.extend(auto_rename_lines(torrent, asked=offer is not None))
+			renamed_rows, renamed_lines = auto_rename_lines(torrent, asked=offer is not None)
+			rows += renamed_rows
+			lines += renamed_lines
 		else:
 			lines.append(get_text("ADD_AUTO_RENAME_PENDING"))
 			threading.Thread(target=deferred_auto_rename, args=(torrent.id, torrent.name, chat_id, thread_id), daemon=True).start()
@@ -6747,7 +6808,7 @@ def added_message(torrent, chat_id=None, thread_id=None, download_dir=None, cate
 		block, markup = series_placed(torrent.id, series_title, previous_dir, series_new)
 	elif automatic:
 		block, markup = series_suggestion(torrent, download_dir)
-	text = "\n".join(lines)
+	text = "\n".join([get_text("ADD_OK", html.escape(torrent.name)), rich_text.table(rows)] + lines)
 	if offer:
 		text = f"{text}\n\n{offer}"
 		if markup:
@@ -8146,7 +8207,7 @@ def command_help(message):
 	lines = get_text("START_MESSAGE").split("\n")
 	if client.supports_alt_speed:
 		# Right below /settings, where turtle mode also is
-		after = next((i for i, line in enumerate(lines) if line.startswith("/settings")), len(lines) - 1)
+		after = next(i for i, line in enumerate(lines) if "/settings" in line)
 		lines.insert(after + 1, get_text("HELP_TURTLE", turtle_command()))
 	text = "\n".join(lines)
 	send_message(message.chat.id, text, thread_id=message_thread(message))
@@ -8263,7 +8324,7 @@ def command_donors(message):
 	delete_message(message.chat.id, message.message_id)
 	donors = get_donors_online()
 	if donors:
-		text = get_text("DONORS_LIST", "\n".join(f"· {html.escape(d)}" for d in donors))
+		text = get_text("DONORS_LIST", rich_text.bullets(html.escape(d) for d in donors))
 	else:
 		text = get_text("ERROR_GETTING_DONORS")
 	send_message(message.chat.id, text, thread_id=message_thread(message))
@@ -8290,13 +8351,18 @@ def get_donors_online():
 	return sorted(str(d) for d in data)
 
 
+def ask_dir_text(*lines):
+	"""The question of a typed folder, with what it is about (lines) over it"""
+	return get_text("MOVE_NEW_DIR_ASK", "".join(f"{line}\n" for line in lines if line))
+
+
 def current_dirs_text(dirs):
 	dirs = sorted(set(d.rstrip("/") or "/" for d in dirs if d))
 	if not dirs:
 		return ""
 	if len(dirs) == 1:
 		return get_text("CURRENT_DIR", html.escape(dirs[0]))
-	shown = "\n".join(f"• <code>{html.escape(d)}</code>" for d in dirs[:5])
+	shown = rich_text.bullets(f"<code>{html.escape(d)}</code>" for d in dirs[:5])
 	if len(dirs) > 5:
 		shown += "\n" + get_text("INFO_AND_MORE_FILES", len(dirs) - 5)
 	return get_text("CURRENT_DIRS", shown)
@@ -8689,9 +8755,9 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 				keep_both(torrent)
 				edit_message(chat_id, message_id, completed_text(torrent))
 			elif message_html:
-				# The notices of before did not tell where it is, in the third line
-				lines = message_html.split("\n")
-				edit_message(chat_id, message_id, "\n".join(lines[:3 if lines[2:] and lines[2].startswith("📂") else 2]))
+				# Up to its name and, but for the notices of long ago, where it is
+				notice = re.match(r"(?:.*\n)*?🧲.*(?:\n📂.*(?:\n💾.*)?|\s*<table>[\s\S]*?</table>)?", message_html)
+				edit_message(chat_id, message_id, notice.group(0) if notice else message_html)
 
 		elif command == "replaceOk":
 			ctx = get_action_context(args[0], "r")
@@ -8969,11 +9035,8 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 					deliver_move_order(chat_id, [torrent_id], new_dir, progress_text, success_text, thread_id=thread_id, message_id=message_id, reply_markup=back_close_markup(back_call))
 			else:
 				name = torrent.name if torrent else ""
-				prompt = get_text("MOVE_NEW_DIR_ASK")
-				if torrent and torrent.download_dir:
-					prompt = f"{current_dirs_text([torrent.download_dir])}\n{prompt}"
-				if name:
-					prompt = f"{get_text('MOVE_ASK_DIR', html.escape(name))}\n\n{prompt}"
+				prompt = ask_dir_text(get_text("TORRENT_NAME", html.escape(name)) if name else "",
+									current_dirs_text([torrent.download_dir]) if torrent else "")
 				ask_for_input(chat_id, user_id, "move", prompt, thread_id=thread_id, message_id=message_id, torrent_id=torrent_id, name=name, back_call=back_call)
 
 		elif command in ("serMove", "serUndo"):
@@ -9135,10 +9198,8 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 			if pending_torrent is None:
 				edit_message(chat_id, message_id, get_text("ADD_EXPIRED"))
 			else:
-				prompt = get_text("MOVE_NEW_DIR_ASK")
 				name = pending_torrent.get("name")
-				if name:
-					prompt = f"{get_text('ADD_ASK_DIR', html.escape(name))}\n\n{prompt}"
+				prompt = ask_dir_text(get_text("TORRENT_NAME", html.escape(name)) if name else "")
 				ask_for_input(chat_id, user_id, "addDir", prompt, thread_id=thread_id, message_id=message_id, pending_id=pending_id,
 							back_call=build_call("dashboard"))
 
@@ -9234,14 +9295,11 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 			if ctx is None:
 				resume_old_mass_button(chat_id, message_id, "move", mass_ctx)
 				return
-			prompt = get_text("MOVE_NEW_DIR_ASK")
 			try:
 				counted = set(ctx["ids"])
-				dirs_text = current_dirs_text([t.download_dir for t in client.get_torrents() if str(t.id) in counted])
-				if dirs_text:
-					prompt = f"{dirs_text}\n{prompt}"
+				prompt = ask_dir_text(current_dirs_text([t.download_dir for t in client.get_torrents() if str(t.id) in counted]))
 			except TorrentClientError:
-				pass
+				prompt = ask_dir_text()
 			ask_for_input(chat_id, user_id, "massMove", prompt, thread_id=thread_id, message_id=message_id, mass_ctx=mass_ctx,
 						back_call=build_call("list", ctx["filter_key"], 0))
 
@@ -9416,7 +9474,7 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 			render_settings(chat_id, message_id, "add")
 
 		elif command == "autoDirNew":
-			ask_for_input(chat_id, user_id, "autoDir", get_text("MOVE_NEW_DIR_ASK"), thread_id=thread_id, message_id=message_id,
+			ask_for_input(chat_id, user_id, "autoDir", ask_dir_text(), thread_id=thread_id, message_id=message_id,
 						back_call=settings_call("add"))
 
 		elif command == "newSerMenu":
@@ -9450,7 +9508,7 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 			render_settings(chat_id, message_id, "add")
 
 		elif command == "newSerNew":
-			ask_for_input(chat_id, user_id, "newSerDir", get_text("MOVE_NEW_DIR_ASK"), thread_id=thread_id, message_id=message_id,
+			ask_for_input(chat_id, user_id, "newSerDir", ask_dir_text(), thread_id=thread_id, message_id=message_id,
 						back_call=settings_call("add"))
 
 		elif command == "autoCatMenu":
@@ -9475,7 +9533,7 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 			render_favorite_dirs_menu(chat_id, message_id)
 
 		elif command == "favDirAdd":
-			ask_for_input(chat_id, user_id, "favDir", get_text("MOVE_NEW_DIR_ASK"), thread_id=thread_id, message_id=message_id,
+			ask_for_input(chat_id, user_id, "favDir", ask_dir_text(), thread_id=thread_id, message_id=message_id,
 						back_call=build_call("favDirsMenu"))
 
 		elif command == "favDirDel":
@@ -9621,27 +9679,26 @@ def handle_external_torrent(torrent_id):
 		return
 	if torrent is None:
 		return
-	lines = [get_text("NOTIFY_EXTERNAL_ADDED", html.escape(torrent.name), html.escape(torrent.download_dir or ""))]
-	if torrent.total_size and torrent.total_size > 0:
-		lines.append(get_text("ADD_OK_SIZE", sizeof_fmt(torrent.total_size)))
+	lines = []
 	block, markup, target, new = None, None, None, False
 	if (bot_settings.get("notify_external_added") or auto_move_series_enabled(external=True)) and not torrent.auto_managed:
 		target, new = external_series_target(torrent)
 		if target is None and bot_settings.get("notify_external_added"):
 			block, markup = series_suggestion(torrent, torrent.download_dir or "")
-	renamed = []
+	renamed_rows, renamed_lines = [], []
 	if auto_rename_enabled() and bot_settings.get("auto_rename_external"):
 		if torrent.files:
-			renamed = auto_rename_lines(torrent)
+			renamed_rows, renamed_lines = auto_rename_lines(torrent)
 		else:
 			# Its own notifications tell the outcome once the metadata arrives
 			lines.append(get_text("ADD_AUTO_RENAME_PENDING"))
 			threading.Thread(target=deferred_auto_rename, args=(torrent.id, torrent.name), daemon=True).start()
 	# With the add notification off, a rename or a move is still worth telling:
 	# the torrent changed without anyone in the chat asking for it
-	if bot_settings.get("notify_external_added") or renamed or target:
+	if bot_settings.get("notify_external_added") or renamed_rows or renamed_lines or target:
 		count_usage("auto_notify_external")
-		text = "\n".join(lines + renamed)
+		table = rich_text.table(where_rows(torrent.download_dir, torrent.total_size) + renamed_rows)
+		text = "\n".join([get_text("NOTIFY_EXTERNAL_ADDED", html.escape(torrent.name)), table] + lines + renamed_lines)
 		if target:
 			move_external_to_series(torrent, text, target, new)
 			return

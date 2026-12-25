@@ -250,7 +250,7 @@ def run(label, settings):
 	bot.dispatch_callback(CHAT_ID, 1, 1, bot.file_call("filePrio", ctx, root, 0, video, torrent.files[video][0], "d"))
 	torrent = wait_for(lambda: (lambda t: t if t and t.file_priorities.get(t.files[video][0]) != "skip" else None)(client.get_torrent(small_hash)))
 	check(f"[{label}] a file taken back is downloaded again", torrent.file_priorities.get(torrent.files[video][0]) if torrent else None, "normal")
-	check(f"[{label}] and the screen says so", bot.get_text("FILE_DOWNLOADED") in sent[-1][0], True)
+	check(f"[{label}] and the screen says so", rich_fake.table_row(bot.get_text("FILE_DOWNLOAD"), bot.get_text("FILE_DOWNLOADED")) in sent[-1][0], True)
 
 	# A mass delete deletes what its confirmation counted
 	bot.dispatch_callback(CHAT_ID, 1, 1, bot.build_call("mass", "delete", config.FILTER_ALL))

@@ -23,5 +23,6 @@ services:
             - ./auto_mover.py:/app/auto_mover.py
             - ./pending_replaces.py:/app/pending_replaces.py
             - ./add_queue.py:/app/add_queue.py
+            - ./rich_text.py:/app/rich_text.py
             - ./torrent_clients:/app/torrent_clients
             - ./locale:/app/locale

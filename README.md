@@ -59,7 +59,7 @@ Actualmente soporta **Transmission**, **qBittorrent**, **Deluge** y **Download S
 -->
 
 > [!IMPORTANT]
-> Los botones van dentro de los mensajes, algo que Telegram añadió a finales de agosto de 2026: usa una app de Telegram actualizada. Una más antigua no los mostrará.
+> Los mensajes llevan tablas, listas y botones dentro, algo que Telegram añadió a finales de agosto de 2026: usa una app actualizada. Una más antigua no los mostrará bien.
 
 ## Crear tu bot de Telegram
 
@@ -153,8 +153,10 @@ Si añades algo que ya tenías (una copia mejor de la misma película, por ejemp
 
 <!-- dockerhub:skip -->
 ```
-✅ Añadido Weapons (2025) 1080p NF WEB-DL DD+5.1 AV1-HDZ.mkv
-📂 /downloads
+✅ Torrent añadido
+🧲 Weapons (2025) 1080p NF WEB-DL DD+5.1 AV1-HDZ.mkv
+📂 Carpeta   /downloads
+💾 Tamaño    5,2GiB
 
 🔁 ¿Sustituye a uno que ya tienes?
 🗑️ Weapons (2025) - 1080p.mkv
@@ -192,13 +194,15 @@ Muchos trackers privados exigen un tiempo mínimo compartiendo. En **Ajustes →
 ```
 ✅ Descarga completada
 🧲 Weapons (2025) 1080p NF WEB-DL DD+5.1 AV1-HDZ.mkv
+📂 Carpeta   /downloads
+💾 Tamaño    5,2GiB
 
 🔁 Sustitución programada
 🗑️ Se borrará con sus datos: Weapons (2025) - 1080p.mkv
-⏳ en 5d 0h, cuando lleve 7 días compartiendo
+⏳ 30 de diciembre de 2026, 12:40, cuando lleve 7 días compartiendo
 ```
 
-Mientras espera, la ficha de los dos torrents lo dice (`🔁 Sustituirá a: … (en 5d 0h)` en el nuevo, `🔁 Será sustituido por: …` en el anterior) y trae el botón ↩️ **Anular sustitución**. En Ajustes → Sustitución están todas las programadas juntas, con cuánto le queda a cada una y un botón para anularla.
+Mientras espera, la ficha de los dos torrents lo dice (`🔁 Sustituirá a: … (en 5 días)` en el nuevo, `🔁 Será sustituido por: …` en el anterior) y trae el botón ↩️ **Anular sustitución**. En Ajustes → Sustitución están todas las programadas juntas, con cuánto le queda a cada una y un botón para anularla.
 
 - Cuenta el tiempo que el torrent lleva **compartiendo**, el que da el gestor, no los días desde que se descargó. Si está en pausa ese tiempo no avanza, y la ficha lo avisa. qBittorrent solo actualiza ese dato cuando el torrent tiene actividad (un anuncio al tracker, un par), así que ahí la sustitución puede llegar unos minutos después de cumplirse.
 - Si el gestor ya lo ha parado al llegar a su límite de ratio o de tiempo (o, en Download Station, la tarea está finalizada), no va a compartir más y se sustituye sin esperar.
@@ -316,7 +320,7 @@ Las notas numeradas de la tabla están explicadas en [GitHub](https://github.com
 
 ⁸ En su lista de torrents, qBittorrent y Deluge solo dicen el tracker con el que está trabajando cada uno (Deluge, además, por su dominio: `tracker.ejemplo.org` sale como `ejemplo.org`). Un torrent recién añadido recibe los límites de su tracker en cuanto lo anuncia por primera vez, y uno con varios trackers, según el que esté usando en ese momento.
 
-⁹ Transmission lleva la cuenta de lo bajado y subido, el tiempo activo y los arranques, tanto de la sesión como desde siempre; qBittorrent, lo bajado y subido de ambas. Deluge solo cuenta lo de la sesión, desde que arrancó el demonio, y la API de Download Station no da estas cifras.
+⁹ Transmission y qBittorrent llevan la cuenta de lo bajado y subido, tanto de la sesión como en total. Deluge solo cuenta lo de la sesión, desde que arrancó el demonio, y la API de Download Station no da estas cifras.
 
 ¹⁰ Download Station no dice cuándo fue la última actividad de una tarea, así que con él no se puede ordenar por eso.
 

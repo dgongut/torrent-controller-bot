@@ -2022,8 +2022,8 @@ bot.bot_settings.set("auto_mover_wanted_free_gb", 100)
 bot.bot_settings.set("auto_mover_min_days", 7)
 text, _markup = bot.build_settings("mover")
 check("the mover: the screen tells the free space of each shared folder",
-	(f"<code>downloads</code> · {bot.get_text('MOVER_FREE', bot.sizeof_fmt(35 * GB))}" in text,
-	f"<code>video</code> · {bot.get_text('MOVER_FREE', bot.sizeof_fmt(2000 * GB))}" in text), (True, True))
+	(f"<code>downloads</code> <copy/> · {bot.get_text('MOVER_FREE', bot.sizeof_fmt(35 * GB))}" in text,
+	f"<code>video</code> <copy/> · {bot.get_text('MOVER_FREE', bot.sizeof_fmt(2000 * GB))}" in text), (True, True))
 plan = bot.auto_mover_plan()
 check("the mover: under the minimum, the oldest tasks of the source are picked", (plan.outcome, [t.id for t in plan.torrents]), ("move", [old_a, old_b, old_c]))
 bot.bot_settings.set("auto_mover", True)

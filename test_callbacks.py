@@ -36,6 +36,7 @@ from torrent_clients.base import SessionSummary, TorrentInfo
 
 CALLBACK_LIMIT = 64  # Telegram hard limit, see MAX_CALLBACK_DATA_BYTES
 TEXT_LIMIT = 4096  # Telegram hard limit for a message body
+RICH_LIMIT = 32768  # And for the text of a rich one
 BUTTONS_LIMIT = 100  # Telegram hard limit for buttons in one inline keyboard
 TORRENT_ID = "0123456789abcdef0123456789abcdef01234567"  # A qBittorrent hash is 40 hex chars
 CHAT_ID = 1
@@ -260,7 +261,7 @@ def callbacks_of(markup):
 
 def unbalanced_tags(text):
 	stack = []
-	for closing, tag in re.findall(r"<(/?)([a-z]+)[^>]*>", text):
+	for closing, tag in re.findall(r"<(/?)([a-z][a-z0-9-]*)[^>]*(?<!/)>", text):
 		if closing:
 			if not stack or stack.pop() != tag:
 				return True
@@ -301,7 +302,7 @@ def reject_oversized(markup, text, where):
 		REJECTIONS.append(f"{where}: {message}")
 		raise FakeTelegramError(f"{where}: {message}")
 
-	if text is not None and len(text) > TEXT_LIMIT:
+	if text is not None and len(text) > (RICH_LIMIT if isinstance(text, rich_fake.Rich) else TEXT_LIMIT):
 		refuse(f"Bad Request: message is too long ({len(text)} chars)")
 	if text is not None and unbalanced_tags(text):
 		refuse(f"Bad Request: can't parse entities in: {text[-80:]!r}")
@@ -596,7 +597,8 @@ CALLS.clear()
 screen = press(bot_module.build_call("folderPrio", ctx, folders.index(season), 0))
 check("the folder screen counts every file inside", get_text("FOLDER_PRIORITY_TITLE",
 	"Mad.Men.2007.S01.NF.WEB-DL.1080P.AV1-Txv2", len(season_paths)) in screen[0], True)
-check("and how many are downloaded", get_text("FOLDER_WANTED_COUNT", len(season_paths), 0) in screen[0], True)
+check("and how many are downloaded", all(row in screen[0] for row in
+	(rich_fake.table_row(get_text("FOLDER_WANTED"), len(season_paths)), rich_fake.table_row(get_text("FOLDER_SKIPPED"), 0))), True)
 check("with everything downloaded it only offers to download none",
 	(get_text("BUTTON_FOLDER_WANT_ALL") in texts(screen), get_text("BUTTON_FOLDER_SKIP_ALL") in texts(screen)), (False, True))
 check("the priority they all share is marked", "✅ " + get_text("PRIORITY_NORMAL") in texts(screen), True)
@@ -627,7 +629,8 @@ bot_module.client.skipped_files_in_size = False
 screen = press(bot_module.build_call("folderPrio", ctx, folders.index(SERIES_NAME), 0))
 check("a folder half downloaded offers both", (get_text("BUTTON_FOLDER_WANT_ALL") in texts(screen),
 	get_text("BUTTON_FOLDER_SKIP_ALL") in texts(screen)), (True, True))
-check("and counts both", get_text("FOLDER_WANTED_COUNT", len(other_paths), len(season_paths)) in screen[0], True)
+check("and counts both", all(row in screen[0] for row in
+	(rich_fake.table_row(get_text("FOLDER_WANTED"), len(other_paths)), rich_fake.table_row(get_text("FOLDER_SKIPPED"), len(season_paths)))), True)
 CALLS.clear()
 press(bot_module.build_call("folderPrio", ctx, folders.index(SERIES_NAME), 0, "h"))
 check("a priority on a folder only goes to the files downloaded",
@@ -643,32 +646,46 @@ check("downloading none only touches the files downloaded",
 
 episode = SERIES_FILES.index(next(f for f in SERIES_FILES if f[0] == season_paths[0]))
 screen = press(bot_module.build_call("file", ctx, folders.index(season), 0, episode))
-check("a file left out says so", get_text("FILE_SKIPPED") in screen[0], True)
+check("a file left out says so", rich_fake.table_row(get_text("FILE_DOWNLOAD"), get_text("FILE_SKIPPED")) in screen[0], True)
 _, episode_size, episode_done = SERIES_FILES[episode]
 check("a file says how much of it is on disk", get_text("FILE_PROGRESS", D(f"{episode_done / episode_size * 100:.1f}"),
 	bot_module.sizeof_fmt(episode_done), bot_module.sizeof_fmt(episode_size)) in screen[0], True)
-check("and shows no priority", get_text("FILE_PRIORITY", get_text("PRIORITY_NORMAL")) in screen[0], False)
+check("and shows no priority", get_text("FILE_PRIORITY") in screen[0], False)
 check("only offering to download it",
 	[b.callback_data for row in screen[1].keyboard for b in row if b.callback_data.startswith("filePrio|")],
 	[bot_module.file_call("filePrio", ctx, folders.index(season), 0, episode, SERIES_FILES[episode][0], "d")])
 CALLS.clear()
 screen = press(bot_module.build_call("filePrio", ctx, folders.index(season), 0, episode, "d"))
 check("a single file can be brought back", CALLS, [("set_file_priority", TORRENT_ID, [season_paths[0]], "normal")])
-check("and its screen stays", screen[0].startswith(f"<b>{bot_module.file_basename(season_paths[0])}</b>"), True)
+check("and its screen stays", screen[0].startswith(f"<h3>{bot_module.file_basename(season_paths[0])}</h3>"), True)
 CALLS.clear()
 press(bot_module.build_call("filePrio", ctx, folders.index(season), 0, episode, "zz"))
 check("an unknown priority does nothing", CALLS, [])
 PROFILE["priorities"] = {}
 screen = press(bot_module.build_call("file", ctx, folders.index(season), 0, episode))
-check("a downloaded file says so with its priority", (get_text("FILE_DOWNLOADED") in screen[0],
-	get_text("FILE_PRIORITY", get_text("PRIORITY_NORMAL")) in screen[0]), (True, True))
+check("a downloaded file says so with its priority", (rich_fake.table_row(get_text("FILE_DOWNLOAD"), get_text("FILE_DOWNLOADED")) in screen[0],
+	rich_fake.table_row(get_text("FILE_PRIORITY"), get_text("PRIORITY_NORMAL")) in screen[0]), (True, True))
 rows = [[b.callback_data.split("|")[-1] for b in row] for row in screen[1].keyboard if row[0].callback_data.startswith("filePrio|")]
 check("its priorities share a row and leaving it out goes apart", rows, [["l", "n", "h"], ["s"]])
 bot_module.client.file_priority_levels = ("skip", "normal")
 screen = press(bot_module.build_call("file", ctx, folders.index(season), 0, episode))
-check("a manager with a single priority shows none", (get_text("FILE_PRIORITY", get_text("PRIORITY_NORMAL")) in screen[0],
+check("a manager with a single priority shows none", (get_text("FILE_PRIORITY") in screen[0],
 	[b.callback_data.split("|")[-1] for row in screen[1].keyboard for b in row if b.callback_data.startswith("filePrio|")]), (False, ["s"]))
 del bot_module.client.file_priority_levels
+# The screen of the files is a table, with what there is of each folder
+PROFILE["priorities"] = {path: "skip" for path in season_paths}
+files_ctx = bot_module.new_nav_context(TORRENT_ID, config.FILTER_ALL, 0)
+for where, folder_index in (("folders", folders.index(SERIES_NAME)), ("files", folders.index(season))):
+	text, markup = bot_module.build_files(files_ctx, TORRENT_ID, config.FILTER_ALL, 0, folder_index, 0)
+	blocks = rich_fake.parse(bot_module.rich_message(text, markup).html)[0]
+	rows = next(block for block in blocks if block["type"] == "table")["cells"]
+	inside = [row[0]["text"][1]["button"]["callback_data"] for row in rows]
+	check(f"the {where} are rows of a table, opened by their name", inside, callbacks_of(markup)[:len(inside)])
+	check(f"with none of the {where} under it again", set(inside) & {b["callback_data"] for block in blocks if block["type"] == "buttons" for b in block["buttons"]}, set())
+	shares = {row[1]["text"][0] for row in rows}
+	check(f"and what is left out of the {where} has no share", ("-" in shares, shares == {"-"}), (True, where == "files"))
+season_size = sum(size for path, size, _ in SERIES_FILES if path in season_paths)
+check("a folder tells its size", bot_module.folder_figures(bot_module.client.get_torrent(TORRENT_ID), season)[1], bot_module.sizeof_fmt(season_size))
 del PROFILE["priorities"]
 
 # A manager that cannot rename (Download Station) still chooses the files, and
@@ -747,6 +764,12 @@ clamped = bot_module.clamp_text(one_line)
 check("a single oversized line is cut too", len(clamped) <= TEXT_LIMIT, True)
 check("a single oversized line keeps its HTML balanced", unbalanced_tags(clamped), False)
 check("the cut never leaves half a tag", "<" in clamped.split(">")[-1], False)
+# Cut in the middle of a table and of a list, which are left whole
+for block in (bot_module.rich_text.table([[f"Row {n}", "x" * 50] for n in range(900)]), bot_module.rich_text.bullets(f"<code>{'x' * 60}{n}</code>" for n in range(900))):
+	check("a list or table to cut is too long", len(block) > config.MAX_RICH_LENGTH, True)
+	clamped = bot_module.clamp_text(f"<h3>T</h3>\n{block}\nend", config.MAX_RICH_LENGTH)
+	check("a cut list or table is closed", (len(clamped) <= config.MAX_RICH_LENGTH, unbalanced_tags(clamped)), (True, False))
+	check("and still what Telegram takes", rich_fake.parse(bot_module.rich_text.to_rich(clamped))[1], [])
 
 # ---------------------------------------------------------------------------
 # 7. build_call complains instead of failing silently
@@ -1117,7 +1140,7 @@ def walk_pages(render):
 		text, markup = render(page)
 		buttons = [b for row in markup.keyboard for b in row]
 		worst_buttons = max(worst_buttons, len(buttons))
-		worst_text = max(worst_text, len(text))
+		worst_text = max(worst_text, len(bot_module.rich_text.to_plain(text)))
 		oversized += sum(1 for b in buttons if len(str(b.callback_data).encode()) > CALLBACK_LIMIT)
 		for b in buttons:
 			if b.text.startswith("🏷️"):
@@ -1363,15 +1386,17 @@ seeding = detail_text(ratio_limit=2.0, seeding_time=3 * 3600, seeding_time_limit
 	swarm_seeders=42, swarm_leechers=7, seeders=1, leechers=2, peers=3, private=True,
 	tracker_error="Unregistered <torrent>", added_date=now - 86400, completed_date=now - 3600,
 	last_activity=now - 5400, upload_rate=0)
-check("the ratio carries its limit", f"{get_text('INFO_RATIO')}: {D('0.5')} {get_text('INFO_RATIO_LIMIT', '2')}" in seeding, True)
+check("the ratio carries its limit", rich_fake.table_row(get_text("INFO_RATIO"), f"{D('0.5')} {get_text('INFO_RATIO_LIMIT', '2')}") in seeding, True)
 check("the seeding line has time, limit and time left",
-	f"{get_text('INFO_SEEDING_TIME')}: 3h 0m {get_text('INFO_SEEDING_TIME_LIMIT', '7d 0h')} {get_text('INFO_SEEDING_LEFT', '2h 0m')}" in seeding, True)
+	rich_fake.table_row(get_text("INFO_SEEDING_TIME"), f"3h 0m {get_text('INFO_SEEDING_TIME_LIMIT', '7d 0h')} {get_text('INFO_SEEDING_LEFT', '2h 0m')}") in seeding, True)
 check("the peers line has the whole swarm", get_text("INFO_PEERS_DETAIL_SWARM", 1, 42, 2, 7) in seeding, True)
 check("the tracker line says it is private", get_text("INFO_PRIVATE") in seeding, True)
 check("the tracker error is escaped", "Unregistered &lt;torrent&gt;" in seeding, True)
-check("the added line has the completion date",
-	get_text("INFO_COMPLETED", datetime.fromtimestamp(now - 3600).strftime("%Y-%m-%d %H:%M")) in seeding, True)
-check("the status says how long it has been idle", get_text("INFO_IDLE", "1h 30m") in seeding, True)
+check("the completion date has its own row",
+	rich_fake.table_row(get_text("INFO_COMPLETED"), bot_module.moment(now - 3600)) in seeding, True)
+check("a date is counted by the app, with the date itself for one that cannot", bot_module.moment(now - 3600),
+	f'<tg-time unix="{now - 3600}" format="r">{datetime.fromtimestamp(now - 3600).strftime("%Y-%m-%d %H:%M")}</tg-time>')
+check("the status says since when it is idle", get_text("INFO_IDLE", bot_module.moment(now - 5400)) in seeding, True)
 check("no download eta while seeding", get_text("INFO_ETA") in seeding, False)
 
 plain = detail_text()
@@ -1382,9 +1407,9 @@ check("the peers line falls back to the connected ones", get_text("INFO_PEERS_DE
 downloading = detail_text(status=TorrentStatus.DOWNLOADING, progress=40.0, availability=0.857, eta=600,
 	seeding_time=0, download_rate=100, last_activity=now - 5400, swarm_seeders=0, swarm_leechers=-1, seeders=1)
 check("the progress carries the availability", get_text("INFO_AVAILABILITY", D("0.86")) in downloading, True)
-check("a transferring torrent is not idle", get_text("INFO_IDLE", "1h 30m") in downloading, False)
+check("a transferring torrent is not idle", get_text("INFO_IDLE", "") in downloading, False)
 check("no seeding line before it seeds", get_text("INFO_SEEDING_TIME") in downloading, False)
-check("the download eta stays", f"{get_text('INFO_ETA')}: 10m" in downloading, True)
+check("the download eta stays", rich_fake.table_row(get_text("INFO_ETA"), "10m") in downloading, True)
 check("a half known swarm is left out", get_text("INFO_PEERS_DETAIL", 1, 0) in downloading, True)
 
 # The ratio limit of a single torrent: one tap between the usual values, and
@@ -1405,11 +1430,11 @@ check("the torrent screen offers the ratio limit", ratio_button is not None, Tru
 text, markup = ratio_screen(ratio_limit=2.0, ratio_limit_mode="global")
 buttons = labelled(markup)
 check("the ratio screen says the limit comes from the manager",
-	get_text("RATIO_LIMIT_NOW", get_text("RATIO_GLOBAL_VALUE", "2")) in text, True)
+	rich_fake.table_row(get_text("LIMIT_LABEL"), get_text("RATIO_GLOBAL_VALUE", "2")) in text, True)
 check("the manager's option is the one marked", "✅ " + get_text("BUTTON_RATIO_GLOBAL") in buttons, True)
 check("only one option is marked", sum(label.startswith("✅") for label in buttons), 1)
 text, markup = ratio_screen(ratio_limit=-1, ratio_limit_mode="none")
-check("no limit reads as such", get_text("RATIO_LIMIT_NOW", get_text("NO_LIMIT")) in text, True)
+check("no limit reads as such", rich_fake.table_row(get_text("LIMIT_LABEL"), get_text("NO_LIMIT")) in text, True)
 check("and its option is marked", "✅ " + get_text("BUTTON_RATIO_NONE") in labelled(markup), True)
 check("a preset is marked", "✅ " + D("0.5") in labelled(ratio_screen(ratio_limit=0.5, ratio_limit_mode="torrent")[1]), True)
 check("any other value is marked on the typed option",
@@ -1463,7 +1488,7 @@ check("which keeps its buttons", bot_module.build_call("info", TORRENT_ID, confi
 
 # The speed of a single torrent, typed, back on the limits screen
 screen = press(ratio_button)
-check("the limits screen tells both speeds", all(get_text(key, get_text("NO_LIMIT")) in screen[0] for key in ("LIMITS_DOWN", "LIMITS_UP")), True)
+check("the limits screen tells both speeds", all(rich_fake.table_row(get_text(key), get_text("NO_LIMIT")) in screen[0] for key in ("LIMITS_DOWN", "LIMITS_UP")), True)
 for label, direction in ((get_text("BUTTON_TORRENT_DOWN_LIMIT"), "down"), (get_text("BUTTON_TORRENT_UP_LIMIT"), "up")):
 	bot_module.pending_inputs.clear()
 	press(labelled(screen[1])[label])
@@ -1485,7 +1510,7 @@ bot_module.client.get_torrent = lambda torrent_id: limited
 detail = bot_module.build_detail(TORRENT_ID, config.FILTER_ALL, 0)[0]
 check("the torrent screen tells its own download limit", get_text("INFO_SPEED_LIMIT", "800 KB/s") in detail, True)
 check("and nothing for the upload one it does not have", detail.count(get_text("INFO_SPEED_LIMIT", "")[:4]), 1)
-check("the limits screen shows it", get_text("LIMITS_DOWN", "800 KB/s") in bot_module.build_ratio_screen(limited, config.FILTER_ALL, 0)[0], True)
+check("the limits screen shows it", rich_fake.table_row(get_text("LIMITS_DOWN"), "800 KB/s") in bot_module.build_ratio_screen(limited, config.FILTER_ALL, 0)[0], True)
 bot_module.client.get_torrent = real_get
 
 # A manager with speed but no ratio limits per torrent, and the other way round
@@ -1499,7 +1524,7 @@ bot_module.client.supports_ratio_limit = True
 bot_module.client.supports_torrent_speed_limit = False
 text, markup = ratio_screen()
 check("without speed limits per torrent the screen only has the ratio",
-	(get_text("LIMITS_DOWN", "")[:6] in text, get_text("BUTTON_TORRENT_DOWN_LIMIT") in labelled(markup)), (False, False))
+	(get_text("LIMITS_DOWN") in text, get_text("BUTTON_TORRENT_DOWN_LIMIT") in labelled(markup)), (False, False))
 bot_module.client.supports_torrent_speed_limit = True
 
 # Reannounce: only an active torrent with a tracker
@@ -2738,7 +2763,7 @@ for command, expected in (("/tortuga", True), ("/turtle", False), ("/turtle@OwnB
 	text, markup = EDITS[-1]
 	check(f"{command} turns turtle mode {'on' if expected else 'off'}", turtle["on"], expected)
 	check(f"{command} says it is {'on' if expected else 'off'}",
-		bot_module.get_text("TURTLE_ON" if expected else "TURTLE_OFF").split("<b>")[1].split("</b>")[0] in text, True)
+		bot_module.get_text("TURTLE_ON" if expected else "TURTLE_OFF").split("\n")[0] in text, True)
 	check(f"{command} offers the speed screen", bot_module.settings_call("speed") in callbacks_of(markup), True)
 check("on, it shows the turtle speeds", "100 KB/s" in EDITS[-1][0] and "50 KB/s" in EDITS[-1][0], True)
 turtle["on"] = False
@@ -2993,7 +3018,7 @@ plain_screen = press(bot_module.build_call("info", TORRENT_ID, config.FILTER_ALL
 SENDS.clear()
 bot_module.send_message(CHAT_ID, "x", reply_markup=bot_module.close_markup())
 check("refused, it is painted plain, and sent plain only once", (rich_fake.PAINTED[0], len(SENDS)), (0, 1))
-check("with the same text and buttons", (plain_screen[0], callbacks_of(plain_screen[1])), (rich_screen[0], callbacks_of(rich_screen[1])))
+check("with the same text and buttons", (plain_screen[0], callbacks_of(plain_screen[1])), (bot_module.rich_text.to_plain(rich_screen[0]), callbacks_of(rich_screen[1])))
 rich_fake.REFUSE[0] = rich_fake.refusal("Bad Request: message to edit not found")
 EDITS.clear()
 check("a message that is gone is not tried plain too", (bot_module.edit_message(CHAT_ID, MESSAGE_ID, "x", bot_module.close_markup()), EDITS), (None, []))
@@ -3021,6 +3046,61 @@ bot_module.bot.delete_message = lambda *a, **k: True
 
 check("a row that fits stays as it is", [len(row) for row in bot_module.fit_row(bot_module.back_close_markup().keyboard[0])], [2])
 check("every rich message was one Telegram takes, with the same text and buttons and none cut", rich_fake.PROBLEMS[:5], [])
+
+# The list of torrents: a table whose names open them, and the same buttons
+# in the keyboard, for a plain message
+text, markup = bot_module.build_list(config.FILTER_ALL, 0)
+opens = [c for c in callbacks_of(markup) if c.startswith("info|")]
+blocks = rich_fake.parse(bot_module.rich_message(text, markup).html)[0]
+rows = next(block for block in blocks if block["type"] == "table")["cells"]
+check("the list has a row per torrent, opened by its name", [row[0]["text"][1]["button"]["callback_data"] for row in rows], opens)
+check("which is not under it again", [b["callback_data"] for block in blocks if block["type"] == "buttons" for b in block["buttons"]], callbacks_of(markup)[len(opens):])
+plain = bot_module.rich_text.to_plain(text)
+check("a plain message has them only in its keyboard", ("tg-button" in plain, len(opens) > 1), (False, True))
+check("and closed for good, the list still says their names", rich_fake.read_back(text).count("<tr>"), len(opens))
+# Trackers and categories too, each with how many torrents it has
+def opened_in_table(screen):
+	"""What the names of the table of a screen open, and what the buttons under it do"""
+	blocks = rich_fake.parse(bot_module.rich_message(*screen).html)[0]
+	cells = [row[0]["text"][1]["button"]["callback_data"] for block in blocks if block["type"] == "table" for row in block["cells"]]
+	return cells, [b["callback_data"] for block in blocks if block["type"] == "buttons" for b in block["buttons"]]
+
+
+for where, build in (("trackers", bot_module.build_trackers_menu), ("trackers to limit", bot_module.build_tracker_rule_pick), ("categories", bot_module.build_categories_menu)):
+	screen = build()
+	cells, under = opened_in_table(screen)
+	check(f"the {where} are rows of a table opened by their name", (len(cells) > 0, cells + under), (True, [c for c in cells] + [c for c in callbacks_of(screen[1]) if c not in cells]))
+	check(f"with how many torrents each of the {where} has", all(re.search(r"\d+ torrent", bot_module.rich_text.without_tags(line)) for line in screen[0].split("\n") if line.startswith("<tr>")), True)
+arrows = bot_module.InlineKeyboardMarkup()
+arrows.row(*bot_module.pagination_row(0, 3, "categories"))
+sent = bot_module.rich_message("x", arrows).html
+check("the arrow that leads nowhere is disabled, and only that one", (sent.count('type="disabled">⬅️'), sent.count('type="disabled"'), sent.count('type="callback_data"')), (1, 1, 2))
+told = bot_module.rich_text.table(bot_module.where_rows("/a", 5000))
+check("the folder of a message is changed however it was sent", ["<code>/b</code>" in bot_module.with_dir_line(text, "/b") for text in
+	(told, rich_fake.read_back(told), bot_module.rich_text.to_plain(told), "📂 <code>/a</code>\n💾 5KiB")], [True] * 4)
+# What is long is folded, and what is short is not
+def folds(text):
+	return [bot_module.rich_text.inline_html(block["summary"]) for block in rich_fake.parse(bot_module.rich_text.to_rich(text))[0] if block["type"] == "details"]
+
+
+season = [(f"Pack/S/{n}.mkv", 1000, 1000) for n in range(9)]
+for files, folded in ((season, True), (season[:3], False)):
+	detail = detail_text(name="Pack", files=files, download_dir="/x")
+	check(f"the files of a torrent with {len(files)} are folded: {folded}", (folds(detail), detail.count("<li>")), ([get_text("INFO_FILES", len(files))] if folded else [], len(files)))
+	check("told without the folder all of them are in", "<code>S/0.mkv</code>" in detail, True)
+plan = [(f"{n}.mkv", f"new {n}.mkv") for n in range(6)]
+check("a long plan shows how it starts and folds the rest", folds(bot_module.build_plan_preview(plan)), [get_text("INFO_AND_MORE_FILES", 3)])
+check("with every rename in it", bot_module.build_plan_preview(plan).count("<li>"), 6)
+check("a short one is whole, and so is the one that is folded already", (folds(bot_module.build_plan_preview(plan[:4])), folds(bot_module.build_plan_preview(plan, whole=True))), ([], []))
+check("what a setting is for is folded once it is in use", (folds(bot_module.settings_help("x", True)), bot_module.settings_help("x", False)), ([get_text("HELP_FOLDED")], "x"))
+check("what is counted agrees with how many there are", [bot_module.rename_count_text(*counts) for counts in ((1, 0), (4, 0), (1, 1), (3, 2), (0, 1))],
+	{"es": ["1 archivo", "4 archivos", "1 carpeta y 1 archivo", "2 carpetas y 3 archivos", "1 carpeta"],
+	"en": ["1 file", "4 files", "1 folder and 1 file", "2 folders and 3 files", "1 folder"]}[bot_module.LANGUAGE.lower()])
+check("nothing is told as whole before it is", [bot_module.share_text(share) for share in (0, 45.9, 99.99, 100)], ["0%", "45%", "99%", "100%"])
+check("a name is told with spaces, but for the dot of a number", [bot_module.spaced_name(name) for name in ("Mad.Men_2007.S01.DDP5.1.H.264-GRP", "Mad.Men.S01E01.mkv", "Con espacios.y.puntos", "...", "",
+	"ubuntu-24.04.1-desktop-amd64.iso", "arch-2026.12.01-x86_64.iso", "v1.10.2", "RARBG.txt", "Dune.2024.2160p.x265.10bit-GRP")],
+	["Mad Men 2007 S01 DDP5.1 H 264-GRP", "Mad Men S01E01.mkv", "Con espacios.y.puntos", "...", "?",
+	"ubuntu-24.04.1-desktop-amd64.iso", "arch-2026.12.01-x86_64.iso", "v1.10.2", "RARBG.txt", "Dune 2024 2160p x265 10bit-GRP"])
 
 # Every screen painted above, whichever test did it
 check("no button has a color that is not its own", WRONG_STYLES, set())

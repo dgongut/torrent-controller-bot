@@ -432,12 +432,12 @@ text, markup = bot.build_settings("mover")
 calls = callbacks_of(markup)
 check("with both folders the switch shows up", bot.build_call("toggleSetting", "auto_mover") in calls, True)
 check("and the preview", bot.build_call("moverPreview") in calls, True)
-check("each folder with its free space", (f"<code>/ssd</code> · {T('MOVER_FREE', bot.sizeof_fmt(500 * GB))}" in text,
-	f"<code>/media</code> · {T('MOVER_FREE', bot.sizeof_fmt(4000 * GB))}" in text), (True, True))
+check("each folder with its free space", (f"<code>/ssd</code> <copy/> · {T('MOVER_FREE', bot.sizeof_fmt(500 * GB))}" in text,
+	f"<code>/media</code> <copy/> · {T('MOVER_FREE', bot.sizeof_fmt(4000 * GB))}" in text), (True, True))
 check("off, it says nothing moves by itself", T("MOVER_STATUS_OFF") in text, True)
 check("every button fits in what Telegram takes", [c for c in calls if len(c.encode()) > 64], [])
 typed("days", "1")
-check("one day is not days", T("MOVER_DAYS", T("MOVER_DAYS_ONE")) in bot.build_settings("mover")[0], True)
+check("one day is not days", rich_fake.table_row(T("MOVER_DAYS"), T("MOVER_DAYS_OVER", T("MOVER_DAYS_ONE"))) in bot.build_settings("mover")[0], True)
 typed("days", "7")
 
 # A manager that does not tell the free space of the source (qBittorrent out of its default folder)
@@ -691,7 +691,7 @@ now = time.time()
 STATE["torrents"] = [torrent("x1", 50, 30, name="Shared", now=now), torrent("x2", 45, 30, name="Shared", now=now), torrent("solo", 40, 80, now=now)]
 check("torrents sharing their data go together, counted once", tick(), [(["x1", "x2", "solo"], "/media/PELICULAS")])
 check("which the notice counts as what it takes on disk", T("MOVER_DONE", T("MOVER_TORRENTS", 3), bot.sizeof_fmt(110 * GB), "/ssd", "/media") in EDITS[-1][0], True)
-check("and names once", (EDITS[-1][0].count("Shared"), f"• Shared ({bot.sizeof_fmt(30 * GB)}) ×2" in EDITS[-1][0]), (1, True))
+check("and names once", (EDITS[-1][0].count("Shared"), f"<li>Shared ({bot.sizeof_fmt(30 * GB)}) ×2</li>" in EDITS[-1][0]), (1, True))
 
 # Download Station: folders without the leading slash
 fresh(35, default_dir="ssd")
@@ -792,7 +792,7 @@ settings.set("auto_mover_min_free_gb", 40)
 
 # Torrents come by age, which mixes the folders: each folder is named once
 mixed = [torrent("m1", 9, 1), torrent("m2", 8, 1, download_dir="/ssd/SERIES/Lost"), torrent("m3", 7, 1), torrent("m4", 6, 1, download_dir="/ssd/SERIES/Lost")]
-listing = bot.mover_listing(mixed, {"source": "/ssd", "target": "/media"}).split("\n")
+listing = bot.rich_text.to_plain(bot.mover_listing(mixed, {"source": "/ssd", "target": "/media"})).split("\n")
 check("the torrents of a folder go together under it, each folder once",
 	[line[2:9] if line.startswith("•") else line.split("</code>")[0][-10:] for line in listing],
 	["/PELICULAS"[-10:], "Movie.m", "Movie.m", "ERIES/Lost", "Movie.m", "Movie.m"])
@@ -811,7 +811,7 @@ check("nor any longer once a while has gone by", bot.mover_tells("a"), False)
 bot._mover_quiet.clear()
 
 failed = [torrent("x", 9, 1), torrent("y", 9, 1), torrent("z", 9, 1)]
-listing = bot.mover_listing(failed, reasons={"x": "no room", "y": "no permission", "z": "no room"}).split("\n")
+listing = bot.rich_text.to_plain(bot.mover_listing(failed, reasons={"x": "no room", "y": "no permission", "z": "no room"})).split("\n")
 check("what failed for the same reason goes together, with the reason once",
 	[line.strip().replace("<i>", "").replace("</i>", "") for line in listing if "Movie" not in line], ["no room", "no permission"])
 check("in that order", ["Movie.x" in listing[0], "Movie.z" in listing[1], "Movie.y" in listing[3]], [True, True, True])

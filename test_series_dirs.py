@@ -484,10 +484,15 @@ def last():
 
 
 def roundtrip(text):
-	"""What Telegram gives back as html_text: the entities come back as tags,
-	but the escaping is its own (it only escapes &, < and >), so an apostrophe
-	the bot sent as &#x27; comes back as a plain one"""
-	return text.replace("&#x27;", "'").replace("&quot;", '"')
+	"""What the bot reads when a button of the message is pressed: a blank
+	line between every two blocks, and the escaping is Telegram's own (only &,
+	< and >), so an apostrophe sent as &#x27; comes back as a plain one"""
+	return rich_fake.read_back(text)
+
+
+def in_folder(directory):
+	"""How a message tells the folder of a torrent"""
+	return rich_fake.table_row(bot.get_text("INFO_DIR"), f"<code>{directory}</code> <copy/>")
 
 
 def press(data, message_html=None):
@@ -628,7 +633,7 @@ bot.start_add_flow(1, "Chicago.Fire.S14E04.1080p.WEB.h264-ETHEL", magnet="m")
 kind, text, markup = last()
 check("it is added where it was going to", CLIENT.calls[-1] if CLIENT.calls[-1][0] == "add_torrent" else
 	[c for c in CLIENT.calls if c[0] == "add_torrent"][-1], ("add_torrent", "/downloads", None))
-check("the add message says where it is", "📂 <code>/downloads</code>" in text, True)
+check("the add message says where it is", in_folder("/downloads") in text, True)
 check("and suggests the series folder at the end",
 	text.endswith(bot.get_text("SERIES_SUGGEST_ONE", "/media/SERIES/Chicago Fire", "Chicago Fire")), True)
 check("separated from the rest", f"\n\n{bot.get_text('SERIES_SUGGEST_ONE', '/media/SERIES/Chicago Fire', 'Chicago Fire')}" in text, True)
@@ -649,7 +654,7 @@ check("Move moves it", [c for c in CLIENT.calls if c[0] == "move"], [("move", [a
 check("first saying it is moving", bot.get_text("SERIES_MOVING", "/media/SERIES/Chicago Fire") in SCREENS[0][1], True)
 kind, text, markup = last()
 check("then the same add message is edited, not a new one", kind, "edit")
-check("its 📂 line now tells the new folder", "📂 <code>/media/SERIES/Chicago Fire</code>" in text, True)
+check("its 📂 line now tells the new folder", in_folder("/media/SERIES/Chicago Fire") in text, True)
 check("the old folder is gone", "/downloads" in text, False)
 check("the suggestion is gone", "💡" in text, False)
 check("no 'moved to' line", bot.get_text("SERIES_MOVED", "/media/SERIES/Chicago Fire") in text, False)
@@ -667,9 +672,9 @@ press(bot.build_call("serDrop"), message_html=roundtrip(add_message))
 kind, text, markup = last()
 check("Cancel edits the message", kind, "edit")
 check("without the suggestion", "💡" in text, False)
-check("keeping where it is", "📂 <code>/downloads</code>" in text, True)
+check("keeping where it is", in_folder("/downloads") in text, True)
 check("and without buttons", markup, None)
-check("exactly the message before the suggestion", text, add_message.split("\n\n💡")[0])
+check("exactly the message before the suggestion", text, roundtrip(add_message.split("\n\n<blockquote>💡")[0]))
 check("nothing is moved", [c for c in CLIENT.calls if c[0] == "move"], [])
 press(bot.build_call("serDrop"))
 check("a Cancel with no message to read only drops the buttons", last()[0], "markup")
@@ -684,7 +689,7 @@ check("a folder with HTML characters is suggested",
 	button_texts(markup)[0], bot.get_text("BUTTON_SERIES_MOVE", bot.truncate_dir("/tv/Grey's Anatomy & Co")))
 press(buttons(markup)[0][1], message_html=roundtrip(add_message).replace("&#x27;", "'"))
 kind, text, markup = last()
-check("the 📂 line is rewritten with it escaped", "📂 <code>/tv/Grey's Anatomy &amp; Co</code>" in text, True)
+check("the 📂 line is rewritten with it escaped", in_folder("/tv/Grey's Anatomy &amp; Co") in text, True)
 check("and the suggestion removed", "💡" in text, False)
 
 # Move fails
@@ -696,9 +701,9 @@ kind, add_message, markup = last()
 CLIENT.fail_move = PermanentTorrentError("disk full")
 press(buttons(markup)[0][1], message_html=roundtrip(add_message))
 kind, text, markup = last()
-check("a refused move keeps the add message", text.startswith(add_message.split("\n\n💡")[0]), True)
+check("a refused move keeps the add message", text.startswith(roundtrip(add_message.split("\n\n<blockquote>💡")[0])), True)
 check("telling why", bot.get_text("MOVE_REFUSED", "disk full") in text, True)
-check("the 📂 line still tells the truth", "📂 <code>/downloads</code>" in text, True)
+check("the 📂 line still tells the truth", in_folder("/downloads") in text, True)
 check("no suggestion left behind", "💡" in text, False)
 
 # Buttons that outlived a restart, a torrent that is gone
@@ -758,7 +763,7 @@ CLIENT.added = "Chicago.Fire.S14E04.1080p"
 _real_get_torrents = CLIENT.get_torrents
 CLIENT.get_torrents = lambda status=None, query=None: (_ for _ in ()).throw(TorrentClientError("busy"))
 bot.start_add_flow(1, "Chicago.Fire.S14E04.1080p", magnet="m")
-check("a manager that cannot list still gets the torrent added", bot.get_text("ADD_OK", "Chicago.Fire.S14E04.1080p", "/downloads") in last()[1], True)
+check("a manager that cannot list still gets the torrent added", bot.get_text("ADD_OK", "Chicago.Fire.S14E04.1080p") in last()[1] and in_folder("/downloads") in last()[1], True)
 check("just without suggestion", last()[2], None)
 CLIENT.get_torrents = _real_get_torrents
 
@@ -770,7 +775,7 @@ bot.start_add_flow(1, "Chicago.Fire.S14E04.1080p.WEB.h264-ETHEL", magnet="m")
 kind, text, markup = last()
 check("it is added straight into the series folder, not moved",
 	[c for c in CLIENT.calls if c[0] in ("add_torrent", "move")], [("add_torrent", "/media/SERIES/Chicago Fire", None)])
-check("the add message tells that folder", "📂 <code>/media/SERIES/Chicago Fire</code>" in text, True)
+check("the add message tells that folder", in_folder("/media/SERIES/Chicago Fire") in text, True)
 check("and why", text.endswith(bot.get_text("SERIES_PLACED", "Chicago Fire")), True)
 check("no 'moved' line", bot.get_text("SERIES_MOVED", "/media/SERIES/Chicago Fire") in text, False)
 added_id = [t for t in CLIENT.torrents.values() if t.name == CLIENT.added][0].id
@@ -786,7 +791,7 @@ kind, text, markup = last()
 check("Undo moves it where it would have gone", [c for c in CLIENT.calls if c[0] == "move"],
 	[("move", [added_id], "/downloads")])
 check("editing the same message", kind, "edit")
-check("whose 📂 line tells it", "📂 <code>/downloads</code>" in text, True)
+check("whose 📂 line tells it", in_folder("/downloads") in text, True)
 check("without the series line", bot.get_text("SERIES_PLACED", "Chicago Fire") in text, False)
 check("nor buttons", markup, None)
 
@@ -860,7 +865,7 @@ CLIENT.put("Breaking.Bad.S05E16", "/tv/Breaking Bad")
 CLIENT.added = "El.Camino.A.Breaking.Bad.Movie.2019.1080p"
 bot.start_add_flow(1, "El.Camino.A.Breaking.Bad.Movie.2019.1080p", magnet="m")
 check("El Camino goes where movies go", [c for c in CLIENT.calls if c[0] == "add_torrent"], [("add_torrent", "/downloads", None)])
-check("with nothing about Breaking Bad", (last()[2], "Breaking" in last()[1].split("\n", 1)[1]), (None, False))
+check("with nothing about Breaking Bad", (last()[2], "Breaking" in last()[1].split("\n", 2)[2]), (None, False))
 
 fresh(auto_download=True, auto_move_series=True)
 chicago()
@@ -923,7 +928,7 @@ check("at its end", text.endswith(bot.get_text("SERIES_SUGGEST_ONE", "/media/SER
 check("with the buttons", buttons(markup)[0][1], bot.build_call("serMove", torrent.id, bot.get_dir_id("/media/SERIES/Chicago Fire")))
 check("nothing moved", [c for c in CLIENT.calls if c[0] == "move"], [])
 press(buttons(markup)[0][1], message_html=roundtrip(text))
-check("Move edits the notice with the new folder", "📂 <code>/media/SERIES/Chicago Fire</code>" in last()[1], True)
+check("Move edits the notice with the new folder", in_folder("/media/SERIES/Chicago Fire") in last()[1], True)
 check("dropping the suggestion", "💡" in last()[1], False)
 check("keeping the header", last()[1].startswith(text.split("\n")[0]), True)
 
@@ -947,7 +952,7 @@ check("with external on, an external torrent is moved (it is already in the mana
 check("the notice goes out at once saying where it is going",
 	NOTIFIED[0][0].endswith(bot.get_text("SERIES_MOVING", "/media/SERIES/Chicago Fire")), True)
 _, text, markup = last()  # The move, delivered in the background, edits the notice
-check("the notice tells the final folder", "📂 <code>/media/SERIES/Chicago Fire</code>" in text, True)
+check("the notice tells the final folder", in_folder("/media/SERIES/Chicago Fire") in text, True)
 check("not the one it arrived in", "/downloads" in text, False)
 check("and why", text.endswith(bot.get_text("SERIES_PLACED", "Chicago Fire")), True)
 check("with undo back to where it arrived", buttons(markup)[0][1], bot.build_call("serUndo", torrent.id, bot.get_dir_id("/downloads")))
@@ -962,7 +967,7 @@ fresh(notify_external_added=False, auto_download=True, auto_move_series=True, au
 chicago()
 torrent = external("Chicago.Fire.S14E04.1080p")
 check("a move is told even with the external notice off", len(NOTIFIED), 1)
-check("since the torrent changed without anyone asking", "📂 <code>/media/SERIES/Chicago Fire</code>" in last()[1], True)
+check("since the torrent changed without anyone asking", in_folder("/media/SERIES/Chicago Fire") in last()[1], True)
 external("Some.Movie.2025.1080p")
 check("but a movie still says nothing", len(NOTIFIED), 1)
 external("Doctor.Who.S01E01")
@@ -974,7 +979,7 @@ CLIENT.fail_move = TorrentClientError("busy")
 torrent = external("Chicago.Fire.S14E04.1080p")
 check("a failed external move is told in its notice", last()[1].endswith(bot.get_text("MOVE_GIVE_UP", "busy")), True)
 check("without the undo and keep buttons of a move that happened", last()[2], None)
-check("telling the folder it is really in", "📂 <code>/downloads</code>" in last()[1], True)
+check("telling the folder it is really in", in_folder("/downloads") in last()[1], True)
 
 fresh(notify_external_added=False, auto_download=True, auto_move_series=True, auto_move_series_external=True)
 chicago()
@@ -1004,7 +1009,7 @@ def _times_out_once(torrent_ids, new_dir):
 CLIENT.move_torrents = _times_out_once
 torrent = external("Chicago.Fire.S14E04.1080p")
 CLIENT.move_torrents = _real_client_move
-check("a move that timed out is retried, not told as staying behind", "📂 <code>/media/SERIES/Chicago Fire</code>" in last()[1], True)
+check("a move that timed out is retried, not told as staying behind", in_folder("/media/SERIES/Chicago Fire") in last()[1], True)
 check("and ends told as placed", last()[1].endswith(bot.get_text("SERIES_PLACED", "Chicago Fire")), True)
 
 # Managers report when a torrent was added as a unix number: the tie still goes to the most recent
@@ -1049,7 +1054,7 @@ chicago()
 check("with one, a new series goes to a folder named after it in there",
 	add_auto("The.Bear.S03E01.1080p.WEB"), [("add_torrent", "/ssd/SERIES/The Bear", None)])
 kind, text, markup = last()
-check("the add message tells that folder", "📂 <code>/ssd/SERIES/The Bear</code>" in text, True)
+check("the add message tells that folder", in_folder("/ssd/SERIES/The Bear") in text, True)
 check("and that it is a new series", text.endswith(bot.get_text("SERIES_PLACED_NEW", "The Bear")), True)
 bear_id = [t for t in CLIENT.torrents.values() if t.name == CLIENT.added][0].id
 check("with undo back to the automatic folder, and OK", buttons(markup), [
@@ -1668,9 +1673,12 @@ def title_of(text):
 	return text.split("\n", 1)[0]
 
 
+SETTINGS_MAIN = title_of(bot.get_text("SETTINGS_TITLE", "Fake 1.0"))
+
+
 fresh()
 text, calls = screen(bot.build_call("settings"))
-check("the bare settings call is the main screen", title_of(text), bot.get_text("SETTINGS_TITLE", "Fake 1.0"))
+check("the bare settings call is the main screen", title_of(text), SETTINGS_MAIN)
 check("the main screen has one row per section", calls[:-2], [
 	bot.build_call("settings", "limits"), bot.build_call("settings", "notify"), bot.build_call("settings", "add"),
 	bot.build_call("settings", "rename"), bot.build_call("settings", "replace"), bot.build_call("favDirsMenu"),
@@ -1685,7 +1693,7 @@ check("the add row tells the mode", labels[2], bot.get_text("SETTINGS_ROW_ADD", 
 check("the rename row tells its state", labels[3], bot.get_text("SETTINGS_ROW_RENAME"))
 check("the replacement row tells how long it waits", labels[4], "✅ " + bot.get_text("SETTINGS_ROW_REPLACE", bot.get_text("REPLACE_ROW_NOW")))
 check("the favorites row counts them", labels[5], bot.get_text("SETTINGS_ROW_FAV_DIRS", 0))
-check("an unknown screen is the main one", title_of(screen(bot.build_call("settings", "nope"))[0]), bot.get_text("SETTINGS_TITLE", "Fake 1.0"))
+check("an unknown screen is the main one", title_of(screen(bot.build_call("settings", "nope"))[0]), SETTINGS_MAIN)
 
 titles = {"limits": "SETTINGS_LIMITS_TITLE", "speed": "SETTINGS_SPEED_TITLE", "speedDown": "SETTINGS_SPEED_DOWN_TITLE", "speedUp": "SETTINGS_SPEED_UP_TITLE",
 		"turtleDown": "SETTINGS_TURTLE_DOWN_TITLE", "turtleUp": "SETTINGS_TURTLE_UP_TITLE",
@@ -1754,7 +1762,7 @@ check("the statistics go back to the main screen", bot.build_call("settings") in
 bot.client.supports_rename = False
 text, calls = screen(bot.build_call("settings"))
 check("a manager that cannot rename has no rename row", bot.build_call("settings", "rename") in calls, False)
-check("nor rename screen", title_of(screen(bot.build_call("settings", "rename"))[0]), bot.get_text("SETTINGS_TITLE", "Fake 1.0"))
+check("nor rename screen", title_of(screen(bot.build_call("settings", "rename"))[0]), SETTINGS_MAIN)
 bot.client.supports_rename = True
 bot.client.supports_alt_speed = False
 text, calls = screen(bot.build_call("settings", "speed"))
@@ -1987,8 +1995,7 @@ for lang, texts in locales.items():
 	prefixes = [texts[name].split("$", 1)[0] for name in bot.SERIES_BLOCK_KEYS]
 	check(f"the series blocks start with text of their own in {lang}", all(prefixes), True)
 	check(f"and differently in {lang}", len(set(prefixes)), len(prefixes))
-	check(f"the add message keeps its 📂 line in {lang}", "\n📂 <code>$2</code>" in texts["ADD_OK"], True)
-	check(f"and the external notice in {lang}", "\n📂 <code>$2</code>" in texts["NOTIFY_EXTERNAL_ADDED"], True)
+	check(f"the folder of a message is found by its 📂 in {lang}", texts["INFO_DIR"].startswith("📂 "), True)
 
 check("every rich message was one Telegram takes, with the same text and buttons and none cut", rich_fake.PROBLEMS[:5], [])
 

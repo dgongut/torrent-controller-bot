@@ -54,7 +54,7 @@ It currently supports **Transmission**, **qBittorrent**, **Deluge** and **Synolo
 Looking for it on [![](https://badgen.net/badge/icon/docker?icon=docker&label)](https://hub.docker.com/r/dgongut/torrent-controller-bot)?
 
 > [!IMPORTANT]
-> The buttons are inside the messages, which Telegram added at the end of August 2026: use an up-to-date Telegram app. An older one will not show them.
+> The messages have tables, lists and buttons inside, which Telegram added at the end of August 2026: use an up-to-date Telegram app. An older one will not show them properly.
 
 ## Create your Telegram bot
 
@@ -141,8 +141,10 @@ Things to keep in mind:
 When you add something you already had (a better copy of the same movie, say), the add message tells you and asks whether to replace it:
 
 ```
-✅ Added Weapons (2025) 1080p NF WEB-DL DD+5.1 AV1-HDZ.mkv
-📂 /downloads
+✅ Torrent added
+🧲 Weapons (2025) 1080p NF WEB-DL DD+5.1 AV1-HDZ.mkv
+📂 Folder   /downloads
+💾 Size     5.2GiB
 
 🔁 Does it replace one you already have?
 🗑️ Weapons (2025) - 1080p.mkv
@@ -179,13 +181,15 @@ Many private trackers ask for a minimum seeding time. In **Settings → 🔁 Rep
 ```
 ✅ Download completed
 🧲 Weapons (2025) 1080p NF WEB-DL DD+5.1 AV1-HDZ.mkv
+📂 Folder   /downloads
+💾 Size     5.2GiB
 
 🔁 Replacement scheduled
 🗑️ To be deleted with its data: Weapons (2025) - 1080p.mkv
-⏳ in 5d 0h, once it has been seeding for 7 days
+⏳ December 30, 2026, 12:40, once it has been seeding for 7 days
 ```
 
-While it waits, the screen of both torrents says so (`🔁 Will replace: … (in 5d 0h)` on the new one, `🔁 Will be replaced by: …` on the previous one) and has the ↩️ **Cancel replacement** button. Settings → Replacement lists every scheduled one together, with how long each has left and a button to cancel it.
+While it waits, the screen of both torrents says so (`🔁 Will replace: … (in 5 days)` on the new one, `🔁 Will be replaced by: …` on the previous one) and has the ↩️ **Cancel replacement** button. Settings → Replacement lists every scheduled one together, with how long each has left and a button to cancel it.
 
 - What counts is the time the torrent has been **seeding**, as the manager reports it, not the days since it was downloaded. While it is paused that time does not go by, and its screen says so. qBittorrent only updates that figure when something happens to the torrent (an announce to its tracker, a peer), so there the replacement can come a few minutes after it is due.
 - If the manager has already stopped it at its ratio or time limit (or, on Download Station, the task is finished), it will not seed any longer and is replaced without waiting.
@@ -294,7 +298,7 @@ The architecture of the bot is client-agnostic, but their APIs do not offer the 
 
 ⁸ In their torrent lists, qBittorrent and Deluge only tell the tracker each torrent is working with (Deluge, besides, by its domain: `tracker.example.org` shows as `example.org`). A torrent just added gets the limits of its tracker as soon as it announces for the first time, and one with several trackers, by the one it is using at that moment.
 
-⁹ Transmission keeps count of what was downloaded and uploaded, the time active and the number of starts, both for the session and all time; qBittorrent, what was downloaded and uploaded in both. Deluge only counts the session, since the daemon started, and the Download Station API does not give these figures.
+⁹ Transmission and qBittorrent keep count of what was downloaded and uploaded, both for the session and in total. Deluge only counts the session, since the daemon started, and the Download Station API does not give these figures.
 
 ¹⁰ Download Station does not tell when a task was last active, so it cannot sort by that.
 

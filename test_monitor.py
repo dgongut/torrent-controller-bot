@@ -218,6 +218,9 @@ EDITS = []
 bot.bot.edit_message_text = lambda text, chat_id, message_id, **kw: EDITS.append((text, kw.get("reply_markup"))) or True
 bot.bot.send_message = lambda chat_id, text, **kw: EDITS.append((text, kw.get("reply_markup")))
 rich_fake.install(bot)
+# The dates as text: the moment they are for changes from one line to the next
+real_moment = bot.moment
+bot.moment = lambda timestamp, text=None, lasting=False: text or "date"
 DEFERRED = []  # Deferred renames started: (torrent_id, original_name, chat_id, thread_id)
 _real_deferred = bot.deferred_auto_rename
 
@@ -342,13 +345,27 @@ def texts():
 
 
 def external_header(torrent):
-	return bot.get_text("NOTIFY_EXTERNAL_ADDED", bot.html.escape(torrent.name), bot.html.escape(torrent.download_dir))
+	return f'{bot.get_text("NOTIFY_EXTERNAL_ADDED", bot.html.escape(torrent.name))}\n<table>\n{told_folder(torrent.download_dir)}'
+
+
+def told_folder(directory):
+	"""The row of a notice that tells where a torrent is"""
+	return rich_fake.table_row(bot.get_text("INFO_DIR"), bot.rich_text.copyable(directory))
+
+
+def told_rename(name):
+	return rich_fake.table_row(bot.get_text("ADD_AUTO_RENAMED"), f"<b>{name}</b>")
+
+
+def told_add(name, directory="/downloads"):
+	"""How the message of an add starts"""
+	return f'{bot.get_text("ADD_OK", bot.html.escape(name))}\n<table>\n{told_folder(directory)}'
 
 
 def completed_text(name, directory="/downloads"):
 	"""The completion notice of a torrent made by movie() or series()"""
-	where = bot.get_text("TORRENT_WHERE", directory, bot.sizeof_fmt(SIZES.get(name, 1000)))
-	return f"{bot.get_text('NOTIFY_COMPLETED', bot.html.escape(name))}\n{where}"
+	size = rich_fake.table_row(bot.get_text("INFO_SIZE"), bot.sizeof_fmt(SIZES.get(name, 1000)))
+	return f"{bot.get_text('NOTIFY_COMPLETED', bot.html.escape(name))}\n<table>\n{told_folder(directory)}\n{size}\n</table>"
 
 
 def error_text(name, message):
@@ -605,7 +622,7 @@ for notify_external, auto_rename, rename_files, rename_external, supports_rename
 			check(f"{label} it goes to the configured destination", (chat_id, thread_id), (None, None))
 			check(f"{label} it names the torrent as it was added", external_header(movie(name=original)) in text, True)
 			check(f"{label} it tells the new name",
-				bot.get_text("ADD_AUTO_RENAMED", expected_name) in text if expected_name else "✏️" not in text, True)
+				told_rename(expected_name) in text if expected_name else "✏️" not in text, True)
 			check(f"{label} it tells the pending rename only for a magnet being renamed",
 				bot.get_text("ADD_AUTO_RENAME_PENDING") in text, deferred)
 			check(f"{label} a magnet has no size to tell", "💾" in text, kind != "magnet")
@@ -704,10 +721,11 @@ fresh(auto_rename=True, rename_files=True)
 CLIENT.on_add = lambda: CLIENT.put(series())
 text, _markup = bot.perform_add_torrent({"magnet": "m", "data": None}, "/downloads")
 lines = text.split("\n")
-check("the bot add tells the rename", bot.get_text("ADD_AUTO_RENAMED", SERIES_RENAMED) in lines, True)
+check("the bot add tells the rename", told_rename(SERIES_RENAMED) in lines, True)
 check("the bot add tells the rename before the contents",
-	lines.index(bot.get_text("ADD_AUTO_RENAMED", SERIES_RENAMED)) < next(i for i, l in enumerate(lines) if l.startswith("🪄")), True)
-check("the bot add tells the size", bot.get_text("ADD_OK_SIZE", bot.sizeof_fmt(801)) in lines, True)
+	lines.index(told_rename(SERIES_RENAMED)) < next(i for i, l in enumerate(lines) if "🪄" in l), True)
+check("which are folded, to open them by hand", next(l for l in lines if "🪄" in l).startswith("<details><summary>🪄"), True)
+check("the bot add tells the size", rich_fake.table_row(bot.get_text("INFO_SIZE"), bot.sizeof_fmt(801)) in lines, True)
 
 for size in (0, -1, None):
 	fresh()
@@ -831,8 +849,8 @@ states = poll(states)
 check("the late torrent is not taken for external", count_external(), 0)
 check("it is told once", len(NOTIFIED), 1)
 check("as a late add", NOTIFIED[0][0].startswith(bot.get_text("ADD_LATE")), True)
-check("with the add message", bot.get_text("ADD_OK", bot.html.escape(MOVIE_NAME), "/downloads") in NOTIFIED[0][0], True)
-check("and the rename of an add", bot.get_text("ADD_AUTO_RENAMED", MOVIE_RENAMED) in NOTIFIED[0][0], True)
+check("with the add message", told_add(MOVIE_NAME) in NOTIFIED[0][0], True)
+check("and the rename of an add", told_rename(MOVIE_RENAMED) in NOTIFIED[0][0], True)
 check("in the conversation it came from", NOTIFIED[0][1:], (55, 7))
 check("and no longer watched for", bot._late_adds, {})
 states = poll(states)
@@ -1034,7 +1052,7 @@ check("once the manager answers, all of them go, oldest first",
 	[c[1] for c in CLIENT.calls if c[0] == "add_torrent"], [QUEUE_MAGNET, "magnet:?xt=urn:btih:" + "e" * 40, None])
 check("the queue is left empty", (len(QUEUE), queue_files()), (0, []))
 check("each one to where it was going", {c[2] for c in CLIENT.calls if c[0] == "add_torrent"}, {"/downloads"})
-check("the queued message turns into the add message", EDITS[0][0].startswith(bot.get_text("ADD_OK", "Added.0.mkv", "/downloads")), True)
+check("the queued message turns into the add message", EDITS[0][0].startswith(told_add("Added.0.mkv")), True)
 check("the ones without a message are told in a new one", [n[1] for n in NOTIFIED], [55, 55])
 check("and the manager is not left alone any more", QUEUE.wait_time(), 0)
 
@@ -1077,8 +1095,8 @@ landed = CLIENT.put(movie(torrent_id=QUEUE_HASH))
 states = poll(states)
 check("a queued torrent that lands is not taken for external", count_external(), 0)
 check("it leaves the queue", (len(QUEUE), queue_files()), (0, []))
-check("the queued message tells the add", EDITS[-1][0].startswith(bot.get_text("ADD_OK", bot.html.escape(MOVIE_NAME), "/downloads")), True)
-check("with the rename of an add", bot.get_text("ADD_AUTO_RENAMED", MOVIE_RENAMED) in EDITS[-1][0], True)
+check("the queued message tells the add", EDITS[-1][0].startswith(told_add(MOVIE_NAME)), True)
+check("with the rename of an add", told_rename(MOVIE_RENAMED) in EDITS[-1][0], True)
 check("and nothing else is sent", NOTIFIED, [])
 ready()
 CLIENT.calls.clear()
@@ -1095,7 +1113,7 @@ bot._late_adds.clear()
 CLIENT.put(movie(torrent_id=QUEUE_HASH))
 states = poll(states)
 check("after a restart the landed one is still the queued add", (count_external(), len(QUEUE)), (0, 0))
-check("told on its message", EDITS[-1][0].startswith(bot.get_text("ADD_OK", bot.html.escape(MOVIE_NAME), "/downloads")), True)
+check("told on its message", EDITS[-1][0].startswith(told_add(MOVIE_NAME)), True)
 
 # A retry answered with "already there": the earlier try had added it
 fresh()
@@ -1107,7 +1125,7 @@ CLIENT.put(movie(torrent_id=QUEUE_HASH)).added_date = time.time()
 CLIENT.on_add = _duplicate
 ready()
 bot.process_add_queue()
-check("a retry that finds it added since the first try tells the add", EDITS[-1][0].startswith(bot.get_text("ADD_OK", bot.html.escape(MOVIE_NAME), "/downloads")), True)
+check("a retry that finds it added since the first try tells the add", EDITS[-1][0].startswith(told_add(MOVIE_NAME)), True)
 check("and the queue is empty", len(QUEUE), 0)
 
 # ...but one that was there before the first try is a duplicate
@@ -1190,7 +1208,7 @@ CLIENT.on_add = _duplicate
 ready()
 bot.process_add_queue()
 states = poll(states)
-check("the landed one is told once, as the add", (count_external(), EDITS[-1][0].startswith(bot.get_text("ADD_OK", bot.html.escape(MOVIE_NAME), "/downloads"))), (0, True))
+check("the landed one is told once, as the add", (count_external(), EDITS[-1][0].startswith(told_add(MOVIE_NAME))), (0, True))
 
 # A final error after waiting says which torrent it was
 fresh()
@@ -1252,7 +1270,7 @@ CLIENT.calls.clear()
 bot.start_add_flow(55, "Queued.Movie", magnet=QUEUE_MAGNET)
 check("without the default folder the add goes on, to the manager's own",
 	[c[2] for c in CLIENT.calls if c[0] == "add_torrent"], [None])
-check("and is told", SENT[-1][1].startswith(bot.get_text("ADD_OK", bot.html.escape(MOVIE_NAME), "/downloads")), True)
+check("and is told", SENT[-1][1].startswith(told_add(MOVIE_NAME)), True)
 CLIENT.get_default_download_dir = lambda: (_ for _ in ()).throw(TorrentClientError("Error getting default download dir: timeout when connection to transmission daemon"))
 CLIENT.calls.clear()
 bot.start_add_flow(55, "Queued.Movie", magnet=QUEUE_MAGNET)
@@ -1264,7 +1282,7 @@ CLIENT.get_default_download_dir = _real_default_dir
 ready()
 bot.process_add_queue()
 check("when sent, it goes to the manager's own folder", [c[2] for c in CLIENT.calls if c[0] == "add_torrent"], [None])
-check("and its message tells the add", EDITS[-1][0].startswith(bot.get_text("ADD_OK", bot.html.escape(MOVIE_NAME), "/downloads")), True)
+check("and its message tells the add", EDITS[-1][0].startswith(told_add(MOVIE_NAME)), True)
 CLIENT.get_default_download_dir = _real_default_dir
 bot_settings.set("auto_download", False)
 empty_queue()
@@ -1950,7 +1968,7 @@ for auto_replace, notify_completed, expected in ((False, True, "REPLACE_HINT_ASK
 	label = f"[replace={auto_replace} notify={notify_completed}]"
 	fresh(auto_rename=True, auto_replace=auto_replace, notify_completed=notify_completed)
 	old_copy()
-	lines = bot.auto_rename_lines(CLIENT.put(movie()))
+	_, lines = bot.auto_rename_lines(CLIENT.put(movie()))
 	check(f"{label} the add tells in one line what will happen when it finishes, or that it keeps its name", lines,
 		[bot.get_text(expected or "ADD_AUTO_RENAME_DUPLICATE", MOVIE_RENAMED)])
 	check(f"{label} which is no warning", "⚠️" in "".join(lines), False)
@@ -2011,8 +2029,12 @@ EDITS.clear()
 bot.dispatch_callback(1, 100, 1, bot.build_call("replaceSkip", new.id), message_html=offer_text(MOVIE_NAME, MOVIE_RENAMED))
 check("a torrent gone keeps its name in the notice, and where it was", EDITS[-1], (completed_text(MOVIE_NAME), None))
 EDITS.clear()
-bot.dispatch_callback(1, 100, 1, bot.build_call("replaceSkip", new.id), message_html=offer_text(MOVIE_NAME, MOVIE_RENAMED).replace("\n" + bot.get_text("TORRENT_WHERE", "/downloads", bot.sizeof_fmt(1000)), ""))
-check("and in a notice of before, which did not tell where", EDITS[-1], (bot.get_text("NOTIFY_COMPLETED", MOVIE_NAME), None))
+bot.dispatch_callback(1, 100, 1, bot.build_call("replaceSkip", new.id), message_html=f"✅ <b>Done</b>\n🧲 <b>{MOVIE_NAME}</b>\n♻️ offer")
+check("and in a notice of before, which did not tell where", EDITS[-1], (f"✅ <b>Done</b>\n🧲 <b>{MOVIE_NAME}</b>", None))
+bot.dispatch_callback(1, 100, 1, bot.build_call("replaceSkip", new.id), message_html=f"✅ <b>Done</b>\n🧲 <b>{MOVIE_NAME}</b>\n📂 <code>/x</code> · 💾 1B\n♻️ offer")
+check("nor in one that told it in a line", EDITS[-1], (f"✅ <b>Done</b>\n🧲 <b>{MOVIE_NAME}</b>\n📂 <code>/x</code> · 💾 1B", None))
+bot.dispatch_callback(1, 100, 1, bot.build_call("replaceSkip", new.id), message_html=rich_fake.read_back(offer_text(MOVIE_NAME, MOVIE_RENAMED)))
+check("and as Telegram hands it over", EDITS[-1], (rich_fake.read_back(completed_text(MOVIE_NAME)), None))
 # The previous one went away in between: confirming does nothing
 fresh()
 old = old_copy()
@@ -2070,7 +2092,7 @@ def minimum(days):
 
 
 def when_in(days_left, of=7):
-	return bot.get_text("REPLACE_WHEN_IN_WHY", bot.format_eta(int(days_left * DAY)), bot.days_text(of))
+	return bot.get_text("REPLACE_WHEN_IN_WHY", bot.get_text("REPLACE_WHEN_IN", bot.format_eta(int(days_left * DAY))), bot.days_text(of))
 
 
 def scheduled_text(names, when, stalled=False):
@@ -2129,7 +2151,7 @@ check("told as ever", texts(), [f"{completed_text(MOVIE_NAME)}\n\n{replaced_text
 fresh(auto_rename=True, auto_replace=True)
 minimum(7)
 old_copy()
-lines = bot.auto_rename_lines(CLIENT.put(movie()))
+_, lines = bot.auto_rename_lines(CLIENT.put(movie()))
 check("the add tells that the replacement waits for the seeding", lines, [bot.get_text("REPLACE_HINT_AUTO_MIN", MOVIE_RENAMED, bot.days_text(7))])
 
 # The clocks: the seeding time of the manager, else since it finished, else since it was scheduled
@@ -2192,6 +2214,22 @@ line = "\n".join(bot.pending_detail_lines(CLIENT.get_torrent(old.id)))
 check("and of the old one, which names the new one", line,
 	bot.get_text("INFO_REPLACED_BY", bot.names_text([new.name]), bot.get_text("REPLACE_WHEN_IN", bot.format_eta(5 * DAY)) + bot.get_text("REPLACE_WHEN_STALLED")))
 check("a torrent in no replacement has no such line", bot.pending_detail_lines(CLIENT.put(plain())), [])
+
+# The wait is a moment the app counts down to, and only while it goes by
+fresh(auto_rename=True, auto_replace=True)
+minimum(7)
+seeding, stopped = seeded_old(2), seeded_old(2, name="Stopped.One.1999.mkv", status=TorrentStatus.PAUSED)
+new = CLIENT.put(movie(progress=100.0))
+bot.moment = real_moment
+notice = bot.replace_scheduled_text(new, [seeding], None)
+told, again, still = [bot.replace_when(new, [old], short=True)[0] for old in (seeding, seeding, stopped)]
+bot.moment = lambda timestamp, text=None, lasting=False: text or "date"
+moment = bot.re.match(r'<tg-time unix="(\d+)" format="r">(.*)</tg-time>$', told)
+check("the wait is counted down by the app, with the words for one that cannot", moment and moment.group(2), bot.get_text("REPLACE_WHEN_IN", bot.format_eta(5 * DAY)))
+check("to the right moment", abs(int(moment.group(1)) - time.time() - 5 * DAY) <= 61, True)
+check("on the minute, so a repaint does not change it", int(moment.group(1)) % 60, 0)
+check("a notice tells the date, which does not end up as days ago", ('format="Dt"' in notice, 'format="r"' in notice), (True, False))
+check("a wait that is not going by is not counted down", "<tg-time" in still, False)
 
 # Download Station: a finished task will not seed again, so nothing is waited for
 fresh(auto_rename=True, auto_replace=True)
@@ -3149,7 +3187,7 @@ fresh(auto_rename=True)
 old_copy()
 new = CLIENT.put(movie())
 switch_off()
-lines = bot.auto_rename_lines(CLIENT.get_torrent(new.id))
+_, lines = bot.auto_rename_lines(CLIENT.get_torrent(new.id))
 check("off, the add promises no replacement", lines, [bot.get_text("ADD_AUTO_RENAME_DUPLICATE", MOVIE_RENAMED)])
 finish(new, poll(None))
 check("off, a download that could replace another is only told as completed", (texts(), MARKUPS, removals()), ([completed_text(new.name)], [None], []))
@@ -3256,8 +3294,8 @@ check("the main screen counts them", bot.get_text("SETTINGS_ROW_REPLACE", bot.ge
 	[b.text for row in bot.build_settings()[1].keyboard for b in row], True)
 text, markup = bot.build_settings("scheduled")
 check("each one is listed with what it deletes and when",
-	(f"{bot.get_text('SCHEDULED_ITEM', 1, 'New.One.1999.mkv', bot.names_text(['Old.One.1999.mkv']))} · {bot.get_text('REPLACE_WHEN_IN', bot.format_eta(6 * DAY))}" in text,
-	f"{bot.get_text('SCHEDULED_ITEM', 2, 'New.Two.2001.mkv', bot.names_text(['Old.Two.2001.mkv']))} · {bot.get_text('REPLACE_WHEN_DOWNLOADED')}" in text), (True, True))
+	(f"{bot.get_text('SCHEDULED_ITEM', 'New.One.1999.mkv', bot.names_text(['Old.One.1999.mkv']))} · {bot.get_text('REPLACE_WHEN_IN', bot.format_eta(6 * DAY))}" in text,
+	f"{bot.get_text('SCHEDULED_ITEM', 'New.Two.2001.mkv', bot.names_text(['Old.Two.2001.mkv']))} · {bot.get_text('REPLACE_WHEN_DOWNLOADED')}" in text), (True, True))
 check("with a button to call each one off, and the way back to the replacement",
 	([b.split("|")[0] for b in calls_of(markup)], [b.text for row in markup.keyboard for b in row][:2]),
 	(["rpDrop", "rpDrop", "settings", "cerrar"], [bot.get_text("BUTTON_SCHEDULED_CANCEL", 1, "New.One.1999.mkv"), bot.get_text("BUTTON_SCHEDULED_CANCEL", 2, "New.Two.2001.mkv")]))
@@ -3276,7 +3314,7 @@ CLIENT.fail_get = TorrentClientError("Manager busy")
 bot.schedule_replace(first_new, [first_old])
 text, markup = bot.build_settings("scheduled")
 CLIENT.fail_get = None
-check("a manager that does not answer still lists them, without the when", (bot.get_text("SCHEDULED_ITEM", 1, "New.One.1999.mkv", bot.names_text(["Old.One.1999.mkv"])) in text.split("\n\n"), "rpDrop" in calls_of(markup)[0]), (True, True))
+check("a manager that does not answer still lists them, without the when", (f'<li>{bot.get_text("SCHEDULED_ITEM", "New.One.1999.mkv", bot.names_text(["Old.One.1999.mkv"]))}</li>' in text, "rpDrop" in calls_of(markup)[0]), (True, True))
 for extra in range(bot.SCHEDULED_LISTED + 2):
 	bot.pending_replaces.schedule(f"n{extra}", f"New {extra}", [(f"o{extra}", f"Old {extra}")])
 text, markup = bot.build_settings("scheduled")
