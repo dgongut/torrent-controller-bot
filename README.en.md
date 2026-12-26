@@ -12,9 +12,24 @@
 ![Github last-commit](https://img.shields.io/github/last-commit/dgongut/torrent-controller-bot)
 ![Github last-commit](https://badgen.net/github/license/dgongut/torrent-controller-bot)
 
-<img src="https://raw.githubusercontent.com/dgongut/pictures/main/torrent-controller-bot/torrent-controller-bot.png" width="150">
+![Torrent-Controller-Bot](assets/cover-en.png)
 
 Control your torrent client from a single place.
+
+<!-- dockerhub:skip -->
+<table>
+  <tr>
+    <th width="33%">📋 <code>/list</code></th>
+    <th width="33%">🧲 A torrent</th>
+    <th width="33%">📥 Adding</th>
+  </tr>
+  <tr>
+    <td><img src="assets/list-en.png" alt="List of torrents"></td>
+    <td><img src="assets/detail-en.png" alt="The screen of a torrent, with its buttons"></td>
+    <td><img src="assets/add-en.png" alt="Choosing where a torrent is downloaded"></td>
+  </tr>
+</table>
+<!-- /dockerhub:skip -->
 
 - ✅ Dashboard with overall status: speeds, free space, data transferred this session and all time, and torrents grouped by state
 - ✅ Total size of the torrents in every listing, filter or search
@@ -85,6 +100,10 @@ Before starting the container you need your own Telegram bot and your user ident
 
 ## Smart renaming
 
+<!-- dockerhub:skip -->
+![Renaming a film with the suggestion, and a whole series](assets/rename-en.png)
+<!-- /dockerhub:skip -->
+
 When pressing ✏️ Rename on a torrent, the bot tries to generate a clean name suggestion:
 
 - **Movies**: `The.Matrix.1999.1080p.BluRay.x264.mkv` → `The Matrix (1999) - 1080p.mkv`
@@ -140,18 +159,9 @@ Things to keep in mind:
 
 When you add something you already had (a better copy of the same movie, say), the add message tells you and asks whether to replace it:
 
-```
-✅ Torrent added
-🧲 Weapons (2025) 1080p NF WEB-DL DD+5.1 AV1-HDZ.mkv
-📂 Folder   /downloads
-💾 Size     5.2GiB
-
-🔁 Does it replace one you already have?
-🗑️ Weapons (2025) - 1080p.mkv
-📂 /media/movies · 💾 3.1GiB
-If you say yes, I will delete it with its data when the download finishes. Until then nothing is touched.
-      [🔁 Replace the previous one]  [👌 Keep both]
-```
+<!-- dockerhub:skip -->
+![The question when adding a new copy, and the replacement scheduled when it finishes](assets/replace-en.png)
+<!-- /dockerhub:skip -->
 
 - 🔁 **Replace the previous one** schedules it. When the download finishes, the bot deletes the old torrent **with its data** and renames the new one to the name it should have (its subfolders and files too, when the automatic rename includes them). Until then it can be called off from the torrent's screen.
 - 👌 **Keep both** leaves both torrents as they are, and it is not asked again.
@@ -178,17 +188,6 @@ If you would rather not have replacements offered to you, turn **"Suggest replac
 
 Many private trackers ask for a minimum seeding time. In **Settings → 🔁 Replacement** you can pick those days (3, 7, 14 or the ones you type; there is no minimum by default). With a minimum, if the previous torrent has not seeded for that long yet the replacement is not done on the spot: it is **scheduled**, and the bot does it on its own when the time comes and tells you.
 
-```
-✅ Download completed
-🧲 Weapons (2025) 1080p NF WEB-DL DD+5.1 AV1-HDZ.mkv
-📂 Folder   /downloads
-💾 Size     5.2GiB
-
-🔁 Replacement scheduled
-🗑️ To be deleted with its data: Weapons (2025) - 1080p.mkv
-⏳ December 30, 2026, 12:40, once it has been seeding for 7 days
-```
-
 While it waits, the screen of both torrents says so (`🔁 Will replace: … (in 5 days)` on the new one, `🔁 Will be replaced by: …` on the previous one) and has the ↩️ **Cancel replacement** button. Settings → Replacement lists every scheduled one together, with how long each has left and a button to cancel it.
 
 - What counts is the time the torrent has been **seeding**, as the manager reports it, not the days since it was downloaded. While it is paused that time does not go by, and its screen says so. qBittorrent only updates that figure when something happens to the torrent (an announce to its tracker, a peer), so there the replacement can come a few minutes after it is due.
@@ -206,6 +205,10 @@ When the names do not match, the bot cannot know that a torrent is a newer copy 
 <!-- /dockerhub:skip -->
 
 ## Series folder
+
+<!-- dockerhub:skip -->
+![An episode offered to go with the others, and another sent straight there](assets/series-en.png)
+<!-- /dockerhub:skip -->
 
 When an episode or a season pack arrives, the bot looks among the torrents in the manager for others of the same series and offers their folder.
 
@@ -231,6 +234,10 @@ If you keep seasons in subfolders (`Mad Men/Season 01`), an episode of the next 
 <!-- /dockerhub:skip -->
 
 ## Automatic mover
+
+<!-- dockerhub:skip -->
+![Settings of the mover, and the notice of what it moved](assets/mover-en.png)
+<!-- /dockerhub:skip -->
 
 Meant for those who download to a small, fast disk (an SSD, a cache) and keep things in the long run on a big one with the same folders, like the UnRAID *mover* does. It is set up in `/settings` → 🚚 Automatic mover and is off by default:
 
@@ -428,6 +435,8 @@ torrent-controller-bot/
     ├── torrent-controller-bot.py
     ├── Dockerfile_local
     ├── docker-compose.yaml
+    ├── dev
+    │   └── readme_images.sh  # draws the images of this README again
     ├── torrent_clients
     │   ├── __init__.py
     │   ├── base.py

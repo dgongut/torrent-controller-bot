@@ -1,0 +1,173 @@
+<!doctype html>
+<!-- The chat of the images of the README, drawn around the bot's own messages. See ../readme_images.sh. -->
+<meta charset="utf-8"><title></title>
+<style>
+/* The colors of the logo */
+:root{--panel:radial-gradient(95% 125% at 80% 0%,#7a3cf5 0%,#4a4df0 30%,#1f62d8 58%,#0b2f86 100%);--wave:#081f63;--me:#4b50e6;--accent:#6c8dff;--code:#a9bcff;
+ --chat:linear-gradient(170deg,#1b1f4d,#10142f 55%,#141a45)}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{background:transparent;overflow:hidden}
+body{font:16px/1.32 -apple-system,"SF Pro Text",sans-serif;color:#fff;-webkit-font-smoothing:antialiased}
+.panel{position:relative;overflow:hidden;border-radius:28px;
+ background:var(--panel)}
+.panel:before{content:"";position:absolute;left:-10%;right:-10%;bottom:-32%;height:62%;border-radius:50% 50% 0 0/34% 34% 0 0;background:var(--wave);opacity:.5}
+/* A message, with the tags of a rich one as Telegram shows them */
+.b{position:relative;width:fit-content;max-width:100%;background:#1b2836;border-radius:18px;padding:9px 12px 9px;box-shadow:0 1px 1px #0003;font-size:15.5px}
+.b.me{margin-left:auto;background:var(--me);border-bottom-right-radius:6px;padding:7px 12px}
+.b.bot{border-bottom-left-radius:6px}
+.b.wide{width:100%}
+.t{float:right;margin:7px 0 -3px 10px;font-size:11px;color:#ffffff80;line-height:1.2}
+.me .t{margin-top:6px;color:#ffffffb0}
+.b h1{font-size:22px;line-height:1.2;margin:2px 0 6px}
+.b h2{font-size:19px;line-height:1.22;margin:1px 0 6px;letter-spacing:-.01em}
+.b h3{font-size:16px;margin:10px 0 4px}
+.b>h3:first-child,.b>h4:first-child{font-size:17.5px;margin-top:1px}
+.b p{margin:0 0 7px}
+.b ul{list-style:none;margin:0 0 4px}
+.b li{position:relative;padding:1px 0 1px 15px}
+.b li:before{content:"";position:absolute;left:3px;top:10.5px;width:4.5px;height:4.5px;border-radius:50%;background:#ffffff70}
+.b table{border-collapse:separate;border-spacing:0;width:100%;margin:2px 0 9px;font-size:14.5px;border:1px solid #ffffff1c;border-radius:9px;overflow:hidden}
+.b td{padding:5px 9px;vertical-align:middle}
+.b .labels td:first-child{white-space:nowrap}
+.b td[align=right],.b th[align=right]{text-align:right;white-space:nowrap}
+.b th{padding:5px 9px;text-align:left;font-weight:600;background:#ffffff0d}
+.b th+th{border-left:1px solid #ffffff14}
+.b td+td{border-left:1px solid #ffffff14}
+.b tr:nth-child(odd) td{background:#ffffff0d}
+.b code{font:13.5px ui-monospace,"SF Mono",Menlo,monospace;color:var(--code)}
+.b pre{font:11.5px/1.45 ui-monospace,"SF Mono",Menlo,monospace;background:#0e1721;border-left:3px solid var(--accent);border-radius:7px;padding:8px 9px;white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0 2px}
+.b details{margin:0 0 7px;border-top:1px solid #ffffff14;padding-top:7px}
+.b summary{list-style:none;display:flex;justify-content:space-between;align-items:center;font-weight:600;font-size:15px}
+.b summary:after{content:"";width:7px;height:7px;border:solid #ffffff80;border-width:0 1.8px 1.8px 0;transform:rotate(45deg) translate(-2px,-2px);margin-right:4px}
+.b details[open] summary:after{transform:rotate(-135deg) translate(-2px,-2px)}
+.b h4{font-size:16.5px;margin:1px 0 4px}
+.b hr{border:0;border-top:1px solid #ffffff1c;margin:9px 0}
+.b blockquote{border-left:3px solid var(--accent);background:#ffffff0d;border-radius:7px;padding:7px 10px;margin:2px 0 8px}
+.b footer{font-size:12.5px;color:#ffffff90;margin:2px 0 8px}
+.b footer code{font-size:12px;color:#ffffffb0}
+tg-button-row{display:flex;gap:6px;margin-top:6px}
+tg-button{flex:1 1 0;min-width:0;text-align:center;font-weight:600;font-size:14.5px;padding:8.5px 6px;border-radius:11px;background:#ffffff17;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* A button in the middle of a text: a link, or the one that copies what it goes after */
+.b p tg-button,.b td tg-button,.b li tg-button{display:inline;padding:0;background:none;font-weight:inherit;font-size:inherit;white-space:normal;color:var(--code)}
+tg-button[type=disabled]{color:#ffffff40}
+tg-button[style=success]{background:#2c9a57}tg-button[style=danger]{background:#cf433d}tg-button[style=primary]{background:#2a7fd6}
+.file{display:flex;align-items:center;gap:10px;font-weight:600;overflow-wrap:anywhere}
+.file:before{content:"";flex:none;width:40px;height:40px;border-radius:50%;background:#fff3 url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23fff'%3E%3Cpath d='M7 3h7l5 5v12a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zm6.5 1.5V9H18z'/%3E%3C/svg%3E") center/22px no-repeat}
+.file small{display:block;font-weight:400;font-size:12.5px;color:#ffffffb0}
+.mono{filter:invert(1) brightness(1.15)}
+.day{align-self:center;background:#0c1a26b0;color:#ffffffc0;border-radius:12px;padding:3px 11px;font-size:12.5px;font-weight:600}
+/* A phone with a chat */
+.phone{position:absolute;width:402px;height:844px;border-radius:62px;padding:12px;background:linear-gradient(135deg,#4a5560,#141a20 30%,#0c1014 70%,#3d4650);box-shadow:0 40px 80px -18px #00121fcc,0 0 0 1.5px #0a0e12}
+.screen{position:relative;height:100%;border-radius:50px;overflow:hidden;background:var(--chat);display:flex;flex-direction:column}
+.bar{display:flex;justify-content:space-between;align-items:center;padding:17px 30px 0 38px;font-weight:600;font-size:16px;height:50px;background:#14212e}
+.isl{position:absolute;top:11px;left:50%;margin-left:-58px;width:116px;height:33px;border-radius:20px;background:#000;z-index:2}
+.head{display:flex;align-items:center;gap:10px;padding:7px 14px 10px;background:#14212e;border-bottom:1px solid #ffffff12}
+.head img{width:40px;height:40px;object-fit:contain}
+.head b{display:block;font-size:16.5px}.head small{color:#ffffff80;font-size:12.5px}
+.chev{width:11px;height:11px;border:solid var(--accent);border-width:0 0 2.6px 2.6px;transform:rotate(45deg);margin:0 5px 0 6px}
+.chat{flex:1;padding:10px 9px;display:flex;flex-direction:column;gap:7px;justify-content:flex-end;overflow:hidden}
+.chat.top{justify-content:flex-start}
+.input{display:flex;align-items:center;gap:10px;padding:8px 14px 30px;background:#14212e;color:#ffffff66;font-size:15.5px}
+.input i{flex:1;font-style:normal;background:#0c1722;border-radius:19px;padding:8px 14px}
+.input svg{flex:none}
+/* The cover */
+.copy h1{hyphens:manual}
+.cover{width:1280px;height:720px}
+.copy{position:absolute;left:64px;top:0;bottom:0;width:440px;display:flex;flex-direction:column;justify-content:center}
+.copy img{width:132px;margin:0 0 26px -4px;filter:drop-shadow(0 12px 22px #00182a80)}
+.copy h1{font:700 50px/1.06 -apple-system,"SF Pro Display",sans-serif;letter-spacing:-.022em}
+.copy p{font-size:22px;line-height:1.4;margin-top:18px;color:#ffffffd9}
+/* Two columns of messages, for a section of the README */
+.duo{width:900px}
+.duo .b{width:100%}
+.duo .in{position:relative;display:flex;gap:20px;align-items:center;height:100%;padding:26px 24px}
+.duo .col{flex:1 1 0;min-width:0;display:flex;flex-direction:column;gap:9px}
+/* One column, for a table with three */
+.card{width:460px}
+.card .in{position:relative;padding:26px 24px;display:flex;flex-direction:column;gap:9px;justify-content:center;height:100%}
+</style>
+<body><script src="screens.js"></script>
+<script>
+// Which image: page.html#cover-es. The screens come from screens.py.
+const [, image, language] = location.hash.match(/^#(.+)-(es|en)$/);
+const SCREENS = DATA.screens[language];
+const say = (es, en) => language == "es" ? es : en;
+
+// What the app does with a date: "r" is how long ago or how long until, and the rest the date.
+const relative = new Intl.RelativeTimeFormat(language);
+function when(moment, format) {
+	if (format != "r") return new Intl.DateTimeFormat(language, {dateStyle: "long", timeStyle: "short", hour12: false}).format(moment * 1000);
+	const seconds = moment - DATA.now;
+	for (const [length, unit] of [[86400, "day"], [3600, "hour"], [60, "minute"]])
+		if (Math.abs(seconds) >= length) return relative.format(Math.round(seconds / length), unit);
+	return say("ahora mismo", "just now");
+}
+
+function bot(name, time) {
+	let html = SCREENS[name].replace(/<tg-time unix="(\d+)" format="(\w+)">.*?<\/tg-time>/g, (_, moment, format) => when(+moment, format));
+	// Black by themselves. An iPhone in dark mode draws them light; Chrome does not.
+	html = html.replace(/➕|✖️/g, icon => `<span class="mono">${icon}</span>`);
+	const stamp = `<span class="t">${time}</span>`;
+	// After the text when it ends in one, and on a line of its own under anything else.
+	html = html.endsWith("</p>") ? html.slice(0, -4) + stamp + "</p>" : html + stamp;
+	return `<div class="b bot ${/tg-button|<table/.test(html) ? "wide" : ""}">${html}<div style="clear:both"></div></div>`;
+}
+
+const me = (text, time) => `<div class="b me">${text}<span class="t">${time} ✓✓</span></div>`;
+const file = (name, size) => `<div class="file"><span>${name}<small>${size}</small></span></div>`;
+const today = `<div class="day">${say("Hoy", "Today")}</div>`;
+
+const phone = (left, top, chat, fromTheTop = false) => `
+	<div class="phone" style="left:${left}px;top:${top}px;transform:scale(.86);transform-origin:0 0"><div class="screen">
+		<div class="isl"></div>
+		<div class="bar"><span>9:41</span><svg width="62" height="14" viewBox="0 0 62 14" fill="#fff"><rect x="0" y="8" width="3" height="5" rx="1"/><rect x="4.6" y="5.6" width="3" height="7.4" rx="1"/><rect x="9.2" y="3" width="3" height="10" rx="1"/><rect x="13.8" y="0.5" width="3" height="12.5" rx="1"/><rect x="33.5" y="1" width="24" height="12" rx="3.6" fill="none" stroke="#fff" stroke-opacity=".5"/><rect x="35.2" y="2.7" width="18" height="8.6" rx="2.2"/><rect x="59" y="5" width="1.8" height="4.4" rx=".9" fill-opacity=".5"/></svg></div>
+		<div class="head"><div class="chev"></div><img src="logo.png"><div><b>${NAME}</b><small>bot</small></div></div>
+		<div class="chat ${fromTheTop ? "top" : ""}">${chat}</div>
+		</div>
+	</div></div>`;
+const cover = () => `<div class="panel cover">
+	<div class="copy"><img src="logo.png"><h1>${NAME}</h1><p>${SAYING}</p></div>${PHONES()}</div>`;
+// Side by side in a table: all as tall as the tallest.
+const card = (name, height = "auto") => `<div class="panel card" style="height:${height}"><div class="in">${CARDS[name]()}</div></div>`;
+// Two columns of messages, for a section.
+const pair = name => `<div class="panel duo"><div class="in">${PAIRS[name]().map(column => `<div class="col">${column}</div>`).join("")}</div></div>`;
+
+function paint() {
+	const draw = html => {
+		document.body.innerHTML = html;
+		// A column of labels does not wrap; one of names does.
+		for (const table of document.querySelectorAll("table"))
+			if ([...table.rows].every(row => row.cells[0].textContent.length <= 24)) table.classList.add("labels");
+		return document.querySelector(".panel");
+	};
+	let panel;
+	if (image == "cover") panel = draw(cover());
+	else if (image in PAIRS) panel = draw(pair(image));
+	else {
+		const tallest = Math.max(...Object.keys(CARDS).map(name => draw(card(name)).offsetHeight));
+		panel = draw(card(image, `${tallest}px`));
+	}
+	// Read by readme_images.sh, for the picture to be of this size.
+	document.title = `${panel.offsetWidth},${panel.offsetHeight}`;
+}
+</script>
+<script>
+// What each image shows.
+const NAME = "Torrent Controller Bot";
+const SAYING = say("Tu gestor de torrents, desde un único lugar: tu Telegram.", "Your torrent client from a single place: your Telegram.");
+const EPISODE = "Pioneer.One.S01E06.720p.WEB-DL";
+const PHONES = () => phone(548, 96, today + me("/start", "9:36") + bot("dashboard", "9:36"), true)
+	+ phone(890, 36, today + me(file(`${EPISODE}.torrent`, "14 KB"), "9:38") + bot("series_placed", "9:38") + bot("completed", "9:41"), true);
+const CARDS = {
+	list: () => bot("list", "9:41"),
+	detail: () => bot("detail", "9:41"),
+	add: () => me(file(`${EPISODE}.torrent`, "14 KB"), "9:40") + bot("ask_dir", "9:41"),
+};
+const PAIRS = {
+	rename: () => [bot("rename", "9:40"), bot("rename_series", "9:41")],
+	replace: () => [bot("replace_offer", "9:12"), bot("replace_scheduled", "9:41")],
+	series: () => [bot("series_suggested", "9:40"), bot("series_placed", "9:41")],
+	mover: () => [bot("mover", "9:36"), bot("mover_done", "9:41")],
+};
+paint();
+</script>

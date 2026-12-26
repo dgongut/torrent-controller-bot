@@ -12,9 +12,24 @@
 ![Github last-commit](https://img.shields.io/github/last-commit/dgongut/torrent-controller-bot)
 ![Github last-commit](https://badgen.net/github/license/dgongut/torrent-controller-bot)
 
-<img src="https://raw.githubusercontent.com/dgongut/pictures/main/torrent-controller-bot/torrent-controller-bot.png" width="150">
+![Torrent-Controller-Bot](assets/cover-es.png)
 
 Lleva el control de tu gestor de torrents desde un único lugar.
+
+<!-- dockerhub:skip -->
+<table>
+  <tr>
+    <th width="33%">📋 <code>/list</code></th>
+    <th width="33%">🧲 Ficha de un torrent</th>
+    <th width="33%">📥 Añadir</th>
+  </tr>
+  <tr>
+    <td><img src="assets/list-es.png" alt="Listado de torrents"></td>
+    <td><img src="assets/detail-es.png" alt="Ficha de un torrent, con sus botones"></td>
+    <td><img src="assets/add-es.png" alt="Elegir dónde se descarga un torrent"></td>
+  </tr>
+</table>
+<!-- /dockerhub:skip -->
 
 - ✅ Panel de control con estado general: velocidades, espacio libre, datos transferidos en la sesión y desde siempre, y torrents agrupados por estado
 - ✅ Tamaño total de los torrents de cada listado, filtro o búsqueda
@@ -91,6 +106,10 @@ Antes de levantar el contenedor necesitas un bot propio en Telegram y conocer tu
 
 ## Renombrado inteligente
 
+<!-- dockerhub:skip -->
+![Renombrar una película con la sugerencia, y una serie entera](assets/rename-es.png)
+<!-- /dockerhub:skip -->
+
 Al pulsar ✏️ Renombrar sobre un torrent, el bot intenta generar una sugerencia de nombre limpio:
 
 - **Películas**: `The.Matrix.1999.1080p.BluRay.x264.mkv` → `The Matrix (1999) - 1080p.mkv`
@@ -152,18 +171,7 @@ Detalles a tener en cuenta:
 Si añades algo que ya tenías (una copia mejor de la misma película, por ejemplo), el mensaje de añadir te lo dice y te pregunta si quieres sustituirlo.
 
 <!-- dockerhub:skip -->
-```
-✅ Torrent añadido
-🧲 Weapons (2025) 1080p NF WEB-DL DD+5.1 AV1-HDZ.mkv
-📂 Carpeta   /downloads
-💾 Tamaño    5,2GiB
-
-🔁 ¿Sustituye a uno que ya tienes?
-🗑️ Weapons (2025) - 1080p.mkv
-📂 /media/peliculas · 💾 3,1GiB
-Si dices que sí, lo borraré con sus datos cuando termine la descarga. Hasta entonces no se toca nada.
-      [🔁 Sustituir el anterior]  [👌 Mantener ambos]
-```
+![La pregunta al añadir una copia nueva, y la sustitución programada al terminar](assets/replace-es.png)
 <!-- /dockerhub:skip -->
 
 - 🔁 **Sustituir el anterior** la deja programada. Cuando la descarga termina, el bot borra el torrent antiguo **con sus datos** y renombra el nuevo al nombre que le tocaba (y sus subcarpetas y archivos, si el renombrado automático los incluye). Hasta entonces se puede anular desde la ficha.
@@ -191,17 +199,6 @@ Si prefieres que el bot no te proponga sustituciones, apaga **«Sugerir sustituc
 
 Muchos trackers privados exigen un tiempo mínimo compartiendo. En **Ajustes → 🔁 Sustitución** puedes elegir esos días (3, 7, 14 o los que escribas; por defecto no hay mínimo). Con un mínimo, si el torrent anterior todavía no lo ha cumplido la sustitución no se hace en el momento: queda **programada**, y el bot la hace sola cuando toca y te avisa.
 
-```
-✅ Descarga completada
-🧲 Weapons (2025) 1080p NF WEB-DL DD+5.1 AV1-HDZ.mkv
-📂 Carpeta   /downloads
-💾 Tamaño    5,2GiB
-
-🔁 Sustitución programada
-🗑️ Se borrará con sus datos: Weapons (2025) - 1080p.mkv
-⏳ 30 de diciembre de 2026, 12:40, cuando lleve 7 días compartiendo
-```
-
 Mientras espera, la ficha de los dos torrents lo dice (`🔁 Sustituirá a: … (en 5 días)` en el nuevo, `🔁 Será sustituido por: …` en el anterior) y trae el botón ↩️ **Anular sustitución**. En Ajustes → Sustitución están todas las programadas juntas, con cuánto le queda a cada una y un botón para anularla.
 
 - Cuenta el tiempo que el torrent lleva **compartiendo**, el que da el gestor, no los días desde que se descargó. Si está en pausa ese tiempo no avanza, y la ficha lo avisa. qBittorrent solo actualiza ese dato cuando el torrent tiene actividad (un anuncio al tracker, un par), así que ahí la sustitución puede llegar unos minutos después de cumplirse.
@@ -219,6 +216,10 @@ Cuando los nombres no coinciden el bot no puede saber que un torrent es la versi
 <!-- /dockerhub:skip -->
 
 ## Carpeta de la serie
+
+<!-- dockerhub:skip -->
+![Un episodio que se propone mover con los demás, y otro que va directo](assets/series-es.png)
+<!-- /dockerhub:skip -->
 
 Cuando llega un episodio o un pack de temporada, el bot busca entre los torrents del gestor otros de la misma serie y te propone su carpeta.
 
@@ -244,6 +245,10 @@ Si guardas las temporadas en subcarpetas (`Mad Men/Season 01`), un episodio de l
 <!-- /dockerhub:skip -->
 
 ## Mover automático
+
+<!-- dockerhub:skip -->
+![Ajustes del mover, y el aviso de lo que ha movido](assets/mover-es.png)
+<!-- /dockerhub:skip -->
 
 Pensado para quien descarga en un disco rápido y pequeño (un SSD, una caché) y guarda a la larga en otro grande con las mismas carpetas, como hace el *mover* de UnRAID. Se configura en `/settings` → 🚚 Mover automático y está desactivado por defecto:
 
@@ -452,6 +457,8 @@ torrent-controller-bot/
     ├── torrent-controller-bot.py
     ├── Dockerfile_local
     ├── docker-compose.yaml
+    ├── dev
+    │   └── readme_images.sh  # vuelve a dibujar las imágenes de este README
     ├── torrent_clients
     │   ├── __init__.py
     │   ├── base.py
