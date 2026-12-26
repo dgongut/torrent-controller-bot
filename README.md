@@ -12,7 +12,7 @@
 ![Github last-commit](https://img.shields.io/github/last-commit/dgongut/torrent-controller-bot)
 ![Github last-commit](https://badgen.net/github/license/dgongut/torrent-controller-bot)
 
-![Torrent-Controller-Bot](assets/cover-es.png)
+![Portada](assets/cover-es.png)
 
 Lleva el control de tu gestor de torrents desde un único lugar.
 
