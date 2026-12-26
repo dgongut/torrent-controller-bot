@@ -103,6 +103,7 @@ MAX_REMEMBERED_DIRS = 500  # Folders whose buttons keep working after a restart 
 CATEGORIES_PER_PAGE = 10  # Categories listed per page in the category screens
 CATEGORIES_CACHE_TTL = 10  # Seconds the category list is reused before asking again
 FILES_PER_PAGE = 8  # Files listed per page in the torrent files screen
+PARENT_NAME_LENGTH = 20  # Of the folder above, in the row of that screen that goes to it
 MAX_PLAN_PREVIEW_LINES = 40  # Renames shown in the batch rename preview, most of them folded
 MAX_DETAIL_FILES = 40  # Files listed in the screen of a torrent, folded when they are more than a few
 LISTED_IN_SIGHT = 3  # Lines of a long list that are seen without unfolding it

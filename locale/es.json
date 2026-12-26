@@ -176,7 +176,6 @@
 	"RENAME_FULL_KEEP_NAME": "📁 La carpeta principal se queda con su nombre",
 	"RENAME_FULL_CONTENTS": "🗂️ Y dentro, $1:",
 	"BUTTON_RENAME_AUTO_ALL": "🪄 Renombrar todo",
-	"BUTTON_FOLDER_UP": "⬆️ Subir a $1",
 	"BUTTON_FOLDER_RENAME": "✏️ Renombrar",
 	"FOLDER_RENAME_TITLE": "<h3>✏️ Renombrar carpeta</h3>\n📁 <code>$1</code>\n\n💡 Solo cambia el nombre de esta carpeta, lo que hay dentro no se toca",
 	"FOLDER_NO_SUGGESTION": "❌ No se ha podido generar una sugerencia para esta carpeta\n\n💡 Solo se sugiere nombre a las carpetas que identifican una temporada, un episodio o una película con su año",

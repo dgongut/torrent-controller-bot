@@ -176,7 +176,6 @@
 	"RENAME_FULL_KEEP_NAME": "📁 The main folder keeps its name",
 	"RENAME_FULL_CONTENTS": "🗂️ Inside, $1 will be renamed:",
 	"BUTTON_RENAME_AUTO_ALL": "🪄 Rename everything",
-	"BUTTON_FOLDER_UP": "⬆️ Up to $1",
 	"BUTTON_FOLDER_RENAME": "✏️ Rename",
 	"FOLDER_RENAME_TITLE": "<h3>✏️ Rename folder</h3>\n📁 <code>$1</code>\n\n💡 Only this folder's name changes, what is inside is left untouched",
 	"FOLDER_NO_SUGGESTION": "❌ Could not generate a suggestion for this folder\n\n💡 Only folders that identify a season, an episode or a movie with its year get a suggested name",

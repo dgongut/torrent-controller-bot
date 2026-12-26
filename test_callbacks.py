@@ -548,15 +548,41 @@ root_screen = press(bot_module.build_call("files", ctx, folders.index(SERIES_NAM
 root_buttons = callbacks_of(root_screen[1])
 check("the torrent folder shows its three subfolders", sum(b.startswith("files|") and b.endswith("|0") and b.count("|") == 3
 	for b in root_buttons[:3]), 3)
-check("the torrent folder cannot go further up", bot_module.get_text("BUTTON_FOLDER_UP", "/") in
-	[b.text for row in root_screen[1].keyboard for b in row], False)
+def goes_up(screen):
+	"""Whether anything of the listing, in its table or in its keyboard, goes to the folder above"""
+	return ".. (" in screen[0] or any(".. (" in b.text for row in screen[1].keyboard for b in row)
+
+
+check("the torrent folder cannot go further up", goes_up(root_screen), False)
 season = f"{SERIES_NAME}/Mad.Men.2007.S01.NF.WEB-DL.1080P.AV1-Txv2"
 season_screen = press(bot_module.build_call("files", ctx, folders.index(season), 0))
 season_texts = [b.text for row in season_screen[1].keyboard for b in row]
 check("a season folder lists its episodes", sum(t.startswith("🎬") for t in season_texts), bot_module.FILES_PER_PAGE)
-up = [b.callback_data for row in season_screen[1].keyboard for b in row if b.text.startswith("⬆️")]
-check("a season folder can go up to the torrent folder",
-	up, [bot_module.build_call("files", ctx, bot_module.folder_ref(folders, folders.index(SERIES_NAME)), 0)])
+up_call = bot_module.build_call("files", ctx, bot_module.folder_ref(folders, folders.index(SERIES_NAME)), 0)
+season_page_2 = press(bot_module.build_call("files", ctx, folders.index(season), 1))
+for number, screen in enumerate((season_screen, season_page_2), 1):
+	first_row = screen[0].split("<tr>")[1].split("</tr>")[0]
+	check(f"page {number} of a season folder starts with the one above, with no figures",
+		first_row, f'<td>📁 {bot_module.rich_text.button(bot_module.parent_name(bot_module.spaced_name(SERIES_NAME)), up_call)}</td><td align="right"></td><td align="right"></td>')
+	first_button = screen[1].keyboard[0]
+	check(f"and so does its keyboard, for a plain message, on page {number}",
+		[(b.text, b.callback_data) for b in first_button], [(f"📁 {bot_module.parent_name(SERIES_NAME)}", up_call)])
+	check(f"only once on page {number}", (screen[0].count(".. ("), sum(".. (" in b.text for row in screen[1].keyboard for b in row)), (1, 1))
+in_season = [path for path, _, _ in SERIES_FILES if path.startswith(f"{season}/")]
+check("it takes the place of no file of the page", season_screen[0].count("<tr>"), bot_module.FILES_PER_PAGE + 1)
+check("nor is it counted", bot_module.get_text("FILES_TITLE", bot_module.html.escape(SERIES_NAME), "/" + season.split("/")[1], 0, len(in_season), 1,
+	bot_module.math.ceil(len(in_season) / bot_module.FILES_PER_PAGE)) in season_screen[0], True)
+check("it leads to the folder above", press(up_call)[0].split("<table>")[0], root_screen[0].split("<table>")[0])
+check("going back still leads to the torrent", bot_module.build_call("info", TORRENT_ID, config.FILTER_ALL, 0) in callbacks_of(season_screen[1]), True)
+check("the name of the folder above is cut when it is long", bot_module.parent_name("a" * 21), f".. ({'a' * 19}…)")
+check("and whole when it fits", bot_module.parent_name("a" * 20), f".. ({'a' * 20})")
+# Files at the top level: the folder above has no name
+PROFILE["files"] = [("Loose/a.mkv", 1024, True), ("b.mkv", 1024, True)]
+loose = bot_module.torrent_folders(fake_torrent())
+screen = press(bot_module.build_call("files", ctx, loose.index("Loose"), 0))
+check("a folder above without a name is told as /", ">.. (/)<" in screen[0], True)
+check("and it is the top one, which goes no further", goes_up(press(screen[1].keyboard[0][0].callback_data)), False)
+PROFILE["files"] = SERIES_FILES
 
 # Renaming the season folder being browsed leaves the torrent and its files alone
 CALLS.clear()
@@ -682,7 +708,7 @@ for where, folder_index in (("folders", folders.index(SERIES_NAME)), ("files", f
 	inside = [row[0]["text"][1]["button"]["callback_data"] for row in rows]
 	check(f"the {where} are rows of a table, opened by their name", inside, callbacks_of(markup)[:len(inside)])
 	check(f"with none of the {where} under it again", set(inside) & {b["callback_data"] for block in blocks if block["type"] == "buttons" for b in block["buttons"]}, set())
-	shares = {row[1]["text"][0] for row in rows}
+	shares = {row[1]["text"][0] for row in rows if row[1]["text"]}  # The row that goes up has none
 	check(f"and what is left out of the {where} has no share", ("-" in shares, shares == {"-"}), (True, where == "files"))
 season_size = sum(size for path, size, _ in SERIES_FILES if path in season_paths)
 check("a folder tells its size", bot_module.folder_figures(bot_module.client.get_torrent(TORRENT_ID), season)[1], bot_module.sizeof_fmt(season_size))

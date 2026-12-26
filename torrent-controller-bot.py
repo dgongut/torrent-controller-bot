@@ -2057,6 +2057,12 @@ def folder_figures(torrent, folder):
 	return share, sizeof_fmt(sum(size for _, size, _ in inside))
 
 
+def parent_name(name):
+	"""What the folder above is called in a listing. With ".." alone there
+	would be very little to tap, and no telling which folder it goes to"""
+	return f".. ({truncate(name, PARENT_NAME_LENGTH)})"
+
+
 def build_files(ctx_id, torrent_id, filter_key, page, folder_index, file_page, refreshing=False):
 	torrent = client.get_torrent(torrent_id)
 	if torrent is None:
@@ -2082,6 +2088,13 @@ def build_files(ctx_id, torrent_id, filter_key, page, folder_index, file_page, r
 	# the list of torrents
 	markup = InlineKeyboardMarkup(row_width=1)
 	rows = []
+	if folder != root:
+		# The first one on every page, as in any file explorer, and not one of the entries
+		parent = file_folder(folder)
+		name = file_basename(parent) or "/"
+		call = build_call("files", ctx_id, folder_ref(folders, folders.index(parent)), 0)
+		rows.append([f"📁 {rich_text.button(parent_name(spaced_name(name)), call)}", "", ""])
+		markup.add(InlineKeyboardButton(f"📁 {parent_name(name)}", callback_data=call))
 	start = file_page * FILES_PER_PAGE
 	for kind, index in entries[start:start + FILES_PER_PAGE]:
 		if kind == "folder":
@@ -2106,10 +2119,6 @@ def build_files(ctx_id, torrent_id, filter_key, page, folder_index, file_page, r
 	if pages > 1:
 		markup.row(*pagination_row(file_page, pages, "files", ctx_id, folder_index))
 
-	if folder != root:
-		parent = file_folder(folder)
-		markup.row(InlineKeyboardButton(get_text("BUTTON_FOLDER_UP", truncate(file_basename(parent) or "/")),
-										callback_data=build_call("files", ctx_id, folder_ref(folders, folders.index(parent)), 0)))
 	# What acts on the folder being browsed shares a row
 	folder_row = []
 	if client.file_priority_levels:

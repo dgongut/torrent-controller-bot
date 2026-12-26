@@ -127,7 +127,7 @@ Subfolders use the season pack template (or the series or movie one when the fol
 
 ### Files inside the torrent
 
-From a torrent's detail, the 🗂️ Files button lets you browse its folders (enter a subfolder, ⬆️ go up to the previous one) and rename the folder you are in, each file one by one or everything in that folder at once (with a preview before confirming). Files inherit from their season folder and the torrent name whatever they do not carry themselves (title, year and season, never the episode), so a bare episode like `01.mkv` inside `Show.Name.S02.1080p` becomes `2x01 - Show Name - 1080p.mkv`. Subtitles next to a video are renamed along with it so they keep matching, and everything goes through the torrent client, so seeding is preserved.
+From a torrent's detail, the 🗂️ Files button lets you browse its folders (enter a subfolder, go back up with `📁 ..`) and rename the folder you are in, each file one by one or everything in that folder at once (with a preview before confirming). Files inherit from their season folder and the torrent name whatever they do not carry themselves (title, year and season, never the episode), so a bare episode like `01.mkv` inside `Show.Name.S02.1080p` becomes `2x01 - Show Name - 1080p.mkv`. Subtitles next to a video are renamed along with it so they keep matching, and everything goes through the torrent client, so seeding is preserved.
 
 ### Episode title
 
