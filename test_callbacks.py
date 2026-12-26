@@ -1765,7 +1765,7 @@ def tg_message(text="", thread=None, topic=False, chat_type="supergroup", user_i
 
 
 # get_text fills every placeholder in one pass: a value holding "$2" keeps it
-check("a value holding $2 is not filled in again", get_text("MOVE_OK", "Price$2Off", "/dest").count("Price$2Off"), 1)
+check("a value holding $2 is not filled in again", get_text("CATEGORY_DONE", "Price$2Off", "films").count("Price$2Off"), 1)
 
 # Topics: only a topic message is in a topic
 check("a reply outside a forum is not in a topic", bot_module.message_thread(tg_message(thread=501)), None)

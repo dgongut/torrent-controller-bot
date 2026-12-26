@@ -40,6 +40,11 @@ check("a list has its marks", rich_text.to_plain("a:\n" + rich_text.bullets(["b\
 check("and its numbers", rich_text.to_plain(rich_text.numbered(["b", "c"])), "1. b\n2. c")
 check("a table is a line per row", rich_text.to_plain(NAMES), "🧲 Name: <b>A &amp; B</b>\n💾 Size: 3GiB")
 check("with a header each value says what it is of", rich_text.to_plain(PERIODS), "🔽: Session 1GiB · Total 2TiB\n⚖️: Total 1,5")
+QUOTED = f"<blockquote>q\n{rich_text.table([['Folder', rich_text.copyable('/a')], ['Size', '1']])}\nr</blockquote>"
+check("a quote can have a table", rich_text.to_rich(QUOTED), '<blockquote><p>q</p><table striped compact><tr><td>Folder</td><td><code>/a</code> '
+	'<tg-button type="copy_text" text="/a">📋</tg-button></td></tr><tr><td>Size</td><td>1</td></tr></table><p>r</p></blockquote>')
+check("which is lines in a plain message", rich_text.to_plain(QUOTED), "<blockquote>q\nFolder: <code>/a</code>\nSize: 1\nr</blockquote>")
+check("and is read back as it was written", rich_fake.read_back(QUOTED), QUOTED)
 check("the footer and the quote", rich_text.to_plain("a\n\n<footer>f</footer>\n\n<blockquote>q</blockquote>"), "a\n\nf\n\n<blockquote>q</blockquote>")
 check("what is folded is in sight", rich_text.to_plain("a\n\n" + rich_text.folded("S", rich_text.bullets(["b"]))), "a\n\n<b>S</b>\n• b")
 check("blocks with nothing between them are not glued", rich_text.to_plain("a<h4>T</h4>b"), "a\n<b>T</b>\nb")

@@ -363,7 +363,7 @@ def run(label, settings):
 					and not os.path.exists(os.path.join(written, "library", old_name)))), True)
 				kept = client.get_torrent(new.id)
 				check(f"[{label}] and the new one stays as it was", (kept.name if kept else None, os.path.exists(os.path.join(written, "fresh", new_name))), (new_name, True))
-				check(f"[{label}] which is told", bot.get_text("REPLACED_KEPT_NAME", "").split("\n")[0] in sent[-1][0], True)
+				check(f"[{label}] which is told", bot.get_text("REPLACED_NAMED", bot.html.escape(old_name), old.download_dir, bot.sizeof_fmt(old.total_size)) in sent[-1][0], True)
 			client.remove_torrents([t.id for t in (old, new) if client.get_torrent(t.id)], delete_data=True)
 		for setting in ("auto_rename", "auto_replace"):
 			bot.bot_settings.set(setting, False)

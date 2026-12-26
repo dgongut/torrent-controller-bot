@@ -4,8 +4,9 @@ The markup of the texts of the bot, apart from it so it can be tested alone.
 Every text is written once, with the tags Telegram only has in rich messages:
 <h3> the title of a screen, <h4> the one of a section or a notice, <ul> and
 <ol> lists, <table>, <details> what is folded, <footer> the small print, and
-<blockquote> what is set apart (a question inside a notice). Around them, a line
-break is a line break and a blank line starts a paragraph.
+<blockquote> what is set apart (a question inside a notice), which can have a
+table. Around them, a line break is a line break and a blank line starts a
+paragraph.
 
 - to_rich gives the HTML of a rich message, where a line break is nothing
 - to_plain gives the same text for a plain message, which has none of those
@@ -156,6 +157,8 @@ def _rich_block(match):
 	if tag == "details":
 		is_open, summary, body = _DETAILS.fullmatch(block).groups()
 		return f"<details{is_open or ''}><summary>{summary}</summary>{to_rich(body)}</details>"
+	if tag == "blockquote" and has_blocks(match.group(2)):
+		return f"<blockquote>{to_rich(match.group(2))}</blockquote>"
 	if tag in ("ul", "ol", "table"):
 		block = _LAYOUT_BREAK.sub("", block)
 	if tag == "table":
@@ -182,7 +185,9 @@ def _plain_block(match):
 	block, tag, inner = match.group(0), match.group(1), match.group(2)
 	if tag is None:
 		return ""
-	if tag in ("pre", "blockquote"):
+	if tag == "blockquote":
+		return f"<blockquote>{to_plain(inner)}</blockquote>"
+	if tag == "pre":
 		return block
 	if tag == "footer":
 		return inner

@@ -187,9 +187,8 @@ def screens():
 	ROOMS["/ssd"] += sum(one.total_size for one in plan.torrents)
 	shown["mover"] = bot.build_settings_mover()
 	ROOMS["/ssd"] = SSD_ROOM
-	count = bot.mover_count(len(plan.torrents))
 	shown["mover_done"] = (f"{bot.get_text('SETTINGS_MOVER_TITLE')}\n\n"
-						f"{bot.get_text('MOVER_DONE', count, bot.mover_size(plan.torrents), '/ssd', '/media')}\n{bot.mover_told(plan.torrents, plan.rule)}", None)
+						f"{bot.mover_table('MOVER_DONE', plan.torrents, plan.rule)}\n{bot.mover_told(plan.torrents, plan.rule)}", None)
 	return {name: bot.rich_message(*screen).html for name, screen in shown.items()}
 
 

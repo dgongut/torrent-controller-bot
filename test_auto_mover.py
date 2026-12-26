@@ -468,22 +468,30 @@ check("short of space, the screen warns that it is about to move", T("MOVER_STAT
 fresh(40)
 check("at the minimum nothing is moved yet", tick(), [])
 
+def moved_table(key, count, size, source, target, free=None, left=None):
+	"""What a notice of the mover tells before the torrents"""
+	copyable = bot.rich_text.copyable
+	rows = [[T(key), f"<b>{count}</b> · {size}"],
+			[T("MOVER_SOURCE"), copyable(source) + (f" · {T('MOVER_FREE', bot.sizeof_fmt(free))}" if free else "")], [T("MOVER_TARGET"), copyable(target)]]
+	return bot.rich_text.table(rows + ([[T("MOVER_LEFT"), T("MOVER_LEFT_FREE", bot.sizeof_fmt(left))]] if left else []))
+
+
 fresh(35)
 moves = tick()
 # 65 GB are missing: a (30), b (30) and c (30), oldest first, each to its folder
 check("under the minimum, the oldest ones go, each to its folder", moves, [(["a", "c"], "/media/PELICULAS"), (["b"], "/media/SERIES/Lost")])
 check("and are where they were sent", where("a", "b", "c", "d"), ["/media/PELICULAS", "/media/SERIES/Lost", "/media/PELICULAS", "/ssd/PELICULAS"])
 check("one notice is sent", len(SENT), 1)
-check("which tells what and where", T("MOVER_MOVING", T("MOVER_TORRENTS", 3), bot.sizeof_fmt(90 * GB), "/ssd", "/media", bot.sizeof_fmt(35 * GB), bot.sizeof_fmt(125 * GB)) in SENT[0], True)
+check("which tells what and where", moved_table("MOVER_MOVING", T("MOVER_TORRENTS", 3), bot.sizeof_fmt(90 * GB), "/ssd", "/media", 35 * GB, 125 * GB) in SENT[0], True)
 check("names the torrents", all(f"Movie.{name}" in SENT[0] for name in "abc"), True)
 check("under the folder each one goes to", SENT[0].index("/media/PELICULAS</code>") < SENT[0].index("Movie.a") < SENT[0].index("/media/SERIES/Lost</code>") < SENT[0].index("Movie.b"), True)
-check("and is updated once they are moved", T("MOVER_DONE", T("MOVER_TORRENTS", 3), bot.sizeof_fmt(90 * GB), "/ssd", "/media") in EDITS[-1][0], True)
+check("and is updated once they are moved", moved_table("MOVER_DONE", T("MOVER_TORRENTS", 3), bot.sizeof_fmt(90 * GB), "/ssd", "/media") in EDITS[-1][0], True)
 check("the mover stays on", settings.get("auto_mover"), True)
 check("with space again, the next pass does nothing", (tick(), len(SENT)), ([], 1))
 
 STATE["free"]["/ssd"] = 10 * GB
 check("the next time the one left goes, but never the recent one", tick(), [(["d"], "/media/PELICULAS")])
-check("one torrent is not torrents", T("MOVER_DONE", T("MOVER_TORRENTS_ONE"), bot.sizeof_fmt(30 * GB), "/ssd", "/media") in EDITS[-1][0], True)
+check("one torrent is not torrents", moved_table("MOVER_DONE", T("MOVER_TORRENTS_ONE"), bot.sizeof_fmt(30 * GB), "/ssd", "/media") in EDITS[-1][0], True)
 
 # With space needed and nothing to move, the monitor says so once
 STATE["free"]["/ssd"] = 10 * GB
@@ -504,7 +512,7 @@ moves = tick(wait=False)
 check("the order is given", moves, [(["a", "c"], "/media/PELICULAS"), (["b"], "/media/SERIES/Lost")])
 time.sleep(0.3)  # Well past the grace: a torrent being moved is not taken as failed
 check("while the manager moves, the move is not over", bot._auto_mover_job[0]["count"], 3)
-check("nor told as done", T("MOVER_DONE", T("MOVER_TORRENTS", 3), bot.sizeof_fmt(90 * GB), "/ssd", "/media") in EDITS[-1][0], False)
+check("nor told as done", moved_table("MOVER_DONE", T("MOVER_TORRENTS", 3), bot.sizeof_fmt(90 * GB), "/ssd", "/media") in EDITS[-1][0], False)
 check("another pass orders nothing", tick(wait=False), [])
 check("a pass asked by hand says how many are on their way", bot.mover_outcome_text(bot.auto_mover_plan(force=True)), T("MOVER_BUSY", T("MOVER_TORRENTS", 3)))
 check("and so does the screen of the rule", T("MOVER_BUSY", T("MOVER_TORRENTS", 3)) in bot.build_settings("mover")[0], True)
@@ -513,7 +521,7 @@ time.sleep(0.05)
 check("not until the last one is there", bot._auto_mover_job[0]["count"], 3)
 arrive("/media/SERIES/Lost", "b")
 check("then it is over", job_over(), True)
-check("and told", T("MOVER_DONE", T("MOVER_TORRENTS", 3), bot.sizeof_fmt(90 * GB), "/ssd", "/media") in EDITS[-1][0], True)
+check("and told", moved_table("MOVER_DONE", T("MOVER_TORRENTS", 3), bot.sizeof_fmt(90 * GB), "/ssd", "/media") in EDITS[-1][0], True)
 
 # The manager is moving or checking torrents of the source on its own: a
 # move by hand, or the one a restart of the bot lost track of
@@ -530,7 +538,7 @@ fresh(35, move={"SERIES": "refuse"})
 moves = tick()
 check("a refused folder does not stop the others", moves, [(["a", "c"], "/media/PELICULAS")])
 final = EDITS[-1][0]
-check("the notice tells what was moved", T("MOVER_DONE", T("MOVER_TORRENTS", 2), bot.sizeof_fmt(60 * GB), "/ssd", "/media") in final, True)
+check("the notice tells what was moved", moved_table("MOVER_DONE", T("MOVER_TORRENTS", 2), bot.sizeof_fmt(60 * GB), "/ssd", "/media") in final, True)
 check("what was not, and why", T("MOVER_FAILED", T("MOVER_TORRENTS_ONE")) in final and "<i>no such folder</i>" in final, True)
 check("and that the mover is now off", T("MOVER_TURNED_OFF") in final and settings.get("auto_mover"), False)
 STATE["free"]["/ssd"] = 35 * GB
@@ -690,7 +698,7 @@ fresh(35)
 now = time.time()
 STATE["torrents"] = [torrent("x1", 50, 30, name="Shared", now=now), torrent("x2", 45, 30, name="Shared", now=now), torrent("solo", 40, 80, now=now)]
 check("torrents sharing their data go together, counted once", tick(), [(["x1", "x2", "solo"], "/media/PELICULAS")])
-check("which the notice counts as what it takes on disk", T("MOVER_DONE", T("MOVER_TORRENTS", 3), bot.sizeof_fmt(110 * GB), "/ssd", "/media") in EDITS[-1][0], True)
+check("which the notice counts as what it takes on disk", moved_table("MOVER_DONE", T("MOVER_TORRENTS", 3), bot.sizeof_fmt(110 * GB), "/ssd", "/media") in EDITS[-1][0], True)
 check("and names once", (EDITS[-1][0].count("Shared"), f"<li>Shared ({bot.sizeof_fmt(30 * GB)}) ×2</li>" in EDITS[-1][0]), (1, True))
 
 # Download Station: folders without the leading slash
@@ -701,7 +709,7 @@ settings.set("auto_mover_source", "ssd")
 settings.set("auto_mover_target", "media")
 STATE["free"] = {"ssd": 35 * GB, "media": 4000 * GB}
 check("folders without slash are moved the same", tick(), [(["a", "c"], "media/PELICULAS"), (["b"], "media/SERIES/Lost")])
-check("and told as moved", T("MOVER_DONE", T("MOVER_TORRENTS", 3), bot.sizeof_fmt(90 * GB), "ssd", "media") in EDITS[-1][0], True)
+check("and told as moved", moved_table("MOVER_DONE", T("MOVER_TORRENTS", 3), bot.sizeof_fmt(90 * GB), "ssd", "media") in EDITS[-1][0], True)
 settings.set("auto_mover_source", "/ssd")
 settings.set("auto_mover_target", "/media")
 
@@ -714,7 +722,7 @@ check("turned off, nothing is moved", tick(), [])
 
 fresh(60)
 text, markup = press(bot.build_call("moverPreview"))
-check("the preview tells what would go and the space it would leave", T("MOVER_WOULD_MOVE", bot.sizeof_fmt(60 * GB), "/ssd", T("MOVER_TORRENTS", 2), bot.sizeof_fmt(60 * GB), bot.sizeof_fmt(120 * GB)) in text, True)
+check("the preview tells what would go and the space it would leave", moved_table("MOVER_WOULD_MOVE", T("MOVER_TORRENTS", 2), bot.sizeof_fmt(60 * GB), "/ssd", "/media", 60 * GB, 120 * GB) in text, True)
 check("which gets to the wanted space, so nothing else is said", "⚠️" in text, False)
 # Moving everything there is does not always get there, and it is told
 wanted_before = settings.get("auto_mover_wanted_free_gb")

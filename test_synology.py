@@ -2037,7 +2037,7 @@ check("the mover: with its data, and seeding again",
 	dsm.status(old_a), dsm.status(old_b), dsm.broken), (True, False, 30 * GB, "seeding", "seeding", []))
 check("the mover: the others stay where they were", (dsm.where(left), dsm.where(recent), dsm.where(elsewhere)),
 	("downloads/PELICULAS", "downloads/PELICULAS", "video/library"))
-check("the mover: the notice tells them moved", bot.get_text("MOVER_DONE", bot.get_text("MOVER_TORRENTS", 3), bot.sizeof_fmt(90 * GB), "downloads", "video") in MOVER_EDITS[-1], True)
+check("the mover: the notice tells them moved", all(told in MOVER_EDITS[-1] for told in (bot.get_text("MOVER_DONE"), f"<b>{bot.get_text('MOVER_TORRENTS', 3)}</b> · {bot.sizeof_fmt(90 * GB)}", "<code>downloads</code>", "<code>video</code>")), True)
 
 # Something of the same name already in the target: Download Station is not asked to overwrite it
 dsm.free["downloads"] = 35 * GB

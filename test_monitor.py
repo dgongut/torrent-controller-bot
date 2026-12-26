@@ -357,15 +357,21 @@ def told_rename(name):
 	return rich_fake.table_row(bot.get_text("ADD_AUTO_RENAMED"), f"<b>{name}</b>")
 
 
+def renamed_table(name):
+	return f"<table>\n{told_rename(name)}\n</table>"
+
+
 def told_add(name, directory="/downloads"):
 	"""How the message of an add starts"""
 	return f'{bot.get_text("ADD_OK", bot.html.escape(name))}\n<table>\n{told_folder(directory)}'
 
 
-def completed_text(name, directory="/downloads"):
-	"""The completion notice of a torrent made by movie() or series()"""
+def completed_text(name, directory="/downloads", renamed=None):
+	"""The completion notice of a torrent made by movie() or series(). renamed
+	is the name it has taken from the one it has replaced"""
 	size = rich_fake.table_row(bot.get_text("INFO_SIZE"), bot.sizeof_fmt(SIZES.get(name, 1000)))
-	return f"{bot.get_text('NOTIFY_COMPLETED', bot.html.escape(name))}\n<table>\n{told_folder(directory)}\n{size}\n</table>"
+	rename = f"\n{told_rename(renamed)}" if renamed else ""
+	return f"{bot.get_text('NOTIFY_COMPLETED', bot.html.escape(name))}\n<table>\n{told_folder(directory)}\n{size}{rename}\n</table>"
 
 
 def error_text(name, message):
@@ -1428,7 +1434,7 @@ for rename_files in (False, True):
 	CLIENT.get_torrent = _real_get.__get__(CLIENT)
 	names = texts()
 	check(f"[files={rename_files}] the magnet is renamed once its metadata arrives", CLIENT.torrents[m.id].name, SERIES_RENAMED)
-	check(f"[files={rename_files}] and that is told", any(bot.get_text("NOTIFY_AUTO_RENAMED", MAGNET_NAME, SERIES_RENAMED) == n for n in names), True)
+	check(f"[files={rename_files}] and that is told", f"{bot.get_text('NOTIFY_AUTO_RENAMED', MAGNET_NAME)}\n{renamed_table(SERIES_RENAMED)}" in names, True)
 	check(f"[files={rename_files}] the contents follow the setting", any(c[0] == "rename_file" for c in CLIENT.calls), rename_files)
 	check(f"[files={rename_files}] it goes to the configured destination", {(c, th) for _, c, th in NOTIFIED}, {(None, None)})
 
@@ -1491,7 +1497,7 @@ CLIENT.get_torrent = _real_get.__get__(CLIENT)
 check("monitor and deferred rename together: told as added", count_external(), 1)
 check("monitor and deferred rename together: renamed in the end", CLIENT.torrents[m.id].name, MAGNET_RENAMED)
 check("monitor and deferred rename together: the rename told after the add",
-	[external_header(m) in texts()[0], texts()[-1]], [True, bot.get_text("NOTIFY_AUTO_RENAMED", MAGNET_NAME, MAGNET_RENAMED)])
+	[external_header(m) in texts()[0], texts()[-1]], [True, f"{bot.get_text('NOTIFY_AUTO_RENAMED', MAGNET_NAME)}\n{renamed_table(MAGNET_RENAMED)}"])
 
 # ---------------------------------------------------------------------------
 # 10. REPLACE: a finished download takes the name of the one it supersedes
@@ -1512,16 +1518,22 @@ def removals():
 	return [c for c in CLIENT.calls if c[0] == "remove_torrents"]
 
 
-def removed_text(old):
-	"""How the deleted torrents are told: by where they were and their size, the
-	name being the one the new torrent takes"""
-	if len(old) == 1:
-		return bot.get_text("REPLACED_OLD_ONE", bot.sizeof_fmt(old[0].total_size), old[0].download_dir)
-	return bot.get_text("REPLACED_OLD_MANY", len(old))
+def replaced_text(olds):
+	"""What tells a replacement done: where each deleted torrent was and its
+	size, the name being the one the new torrent takes"""
+	return "\n".join(bot.get_text("REPLACED", old.download_dir, bot.sizeof_fmt(old.total_size)) for old in olds)
 
 
-def replaced_text(old, new_name):
-	return bot.get_text("REPLACED", bot.html.escape(new_name), removed_text(old))
+def stays_text(new, name=None):
+	"""The end of what a confirmed replacement asks: the torrent that stays,
+	with the name it will have, or keeping its own"""
+	rows = bot.where_rows(new.download_dir, new.total_size) + ([[bot.get_text("REPLACE_NEW_NAME"), f"<b>{bot.html.escape(name)}</b>"]] if name else [])
+	return f"{bot.get_text('REPLACE_STAYS' if name else 'REPLACE_STAYS_NAMED')}\n<b>{bot.html.escape(new.name)}</b>\n{bot.rich_text.table(rows)}"
+
+
+def completed_replacing_text(old):
+	"""The completion notice of movie(), which has replaced old"""
+	return f"{completed_text(MOVIE_NAME, renamed=MOVIE_RENAMED)}\n\n{replaced_text(old)}"
 
 
 def offer_text(name, suggested):
@@ -1572,7 +1584,7 @@ for notify_completed in (True, False):
 	check(f"{label} the new one takes the name", CLIENT.torrents[new.id].name, MOVIE_RENAMED)
 	check(f"{label} only the new one is left", list(CLIENT.torrents), [new.id])
 	check(f"{label} it is always told, data was deleted",
-		texts(), [f"{completed_text(MOVIE_NAME)}\n\n{replaced_text([old], MOVIE_RENAMED)}"])
+		texts(), [completed_replacing_text([old])])
 	check(f"{label} with no button", MARKUPS, [None])
 
 # Capitals do not tell two names apart: "El Lobo de..." is "El lobo de..."
@@ -1656,7 +1668,7 @@ second = old_copy(directory="/media/b")
 new = CLIENT.put(movie())
 finish(new, poll(None))
 check("every torrent with the name is replaced", removals(), [("remove_torrents", sorted([first.id, second.id]), True)])
-check("and told", texts(), [f"{completed_text(MOVIE_NAME)}\n\n{replaced_text([first, second], MOVIE_RENAMED)}"])
+check("and told", texts(), [completed_replacing_text([first, second])])
 
 # The manager deletes in the background: the rename waits and retries
 fresh(auto_rename=True, auto_replace=True)
@@ -1667,7 +1679,7 @@ new = CLIENT.put(movie())
 finish(new, poll(None))
 check("the rename waits for the deletion and retries", CLIENT.torrents[new.id].name, MOVIE_RENAMED)
 check("three attempts were needed", len([c for c in renames() if c[0] == "rename_torrent"]), 3)
-check("and it is told as done", texts(), [f"{completed_text(MOVIE_NAME)}\n\n{replaced_text([old], MOVIE_RENAMED)}"])
+check("and it is told as done", texts(), [completed_replacing_text([old])])
 
 # A rename that never works is told, the deletion already happened
 fresh(auto_rename=True, auto_replace=True)
@@ -1676,8 +1688,8 @@ old = old_copy()
 new = CLIENT.put(movie())
 finish(new, poll(None))
 check("a rename that never works gives up", len([c for c in renames() if c[0] == "rename_torrent"]), bot.REPLACE_WAIT_ATTEMPTS)
-check("and tells the half done replace", texts(), [f"{completed_text(new.name)}\n\n" + bot.get_text(
-	"REPLACED_NOT_RENAMED", MOVIE_RENAMED, removed_text([old]), "Permission denied")])
+check("and tells the half done replace", texts(), [f"{completed_text(new.name)}\n\n{replaced_text([old])}\n"
+	+ bot.get_text("REPLACED_NOT_RENAMED", MOVIE_RENAMED, "Permission denied")])
 check("the new one keeps its name", CLIENT.torrents[new.id].name, MOVIE_NAME)
 
 # A deletion that fails touches nothing else
@@ -1735,8 +1747,8 @@ text, markup = confirm(markup)
 check("confirming deletes it with its data", removals(), [("remove_torrents", [old.id], True)])
 check("the new one takes the suggested name", CLIENT.torrents[new.id].name, MOVIE_RENAMED)
 check("and the notice names the copy that went, since its name said something else", text,
-	f"{completed_text(MOVIE_NAME)}\n\n" + bot.get_text("REPLACED", bot.html.escape(MOVIE_RENAMED),
-		bot.get_text("REPLACED_OLD_NAMED", bot.html.escape(old.name), bot.sizeof_fmt(old.total_size), bot.html.escape(old.download_dir))))
+	f"{completed_text(MOVIE_NAME, renamed=MOVIE_RENAMED)}\n\n"
+	+ bot.get_text("REPLACED_NAMED", bot.html.escape(old.name), bot.html.escape(old.download_dir), bot.sizeof_fmt(old.total_size)))
 
 # The same film is not the same year, nor the same name with another resolution,
 # nor the same film when not even the year can be read
@@ -1843,9 +1855,9 @@ other = old_copy(name="Some Movie (2030) - mHD.mkv")
 new = CLIENT.put(movie())
 seen = {}
 real_previous = bot.replace_previous
-def spy(torrent_id, only=None):
+def spy(torrent_id, rows, only=None):
 	seen["only"] = only
-	return real_previous(torrent_id, only=only)
+	return real_previous(torrent_id, rows, only=only)
 bot.replace_previous = spy
 finish(new, poll(None))
 bot.replace_previous = real_previous
@@ -1860,7 +1872,7 @@ new = CLIENT.put(movie())
 suggested, previous = bot.replace_targets(CLIENT.torrents[new.id])
 check("before the race the exact copy is the one to replace", [t.name for t in previous], [exact.name])
 CLIENT.torrents.pop(exact.id)
-bot.replace_previous(new.id, only=[str(t.id) for t in previous])
+bot.replace_previous(new.id, [], only=[str(t.id) for t in previous])
 check("a copy that only shares what it is does not take the place of one that is gone", removals(), [])
 check("and it is still there", other.id in CLIENT.torrents, True)
 
@@ -1943,10 +1955,10 @@ finish(new, poll(None))
 EDITS.clear()
 bot.dispatch_callback(1, 100, 1, bot.build_call("replace", new.id))
 text, markup = EDITS[-1]
-check("one that has its name already is not said to change it", text.endswith(bot.get_text("REPLACE_CONFIRM_KEEPS", "", MOVIE_RENAMED).split("\n")[-1]), True)
+check("one that has its name already is not said to change it", text.endswith(stays_text(new)), True)
 text, markup = confirm(markup)
 check("nor renamed", (removals(), renames()), ([("remove_torrents", [old.id], True)], []))
-check("nor told so", bot.get_text("REPLACED_KEPT_NAME", "").split("\n")[0] in text, True)
+check("nor told so", bot.get_text("ADD_AUTO_RENAMED") in text, False)
 
 fresh(auto_rename=True)
 nameless = old_copy(name="x")
@@ -1989,8 +2001,10 @@ old = old_copy()
 new = CLIENT.put(movie())
 text, markup = press("replace", new.id)
 check("the confirmation names what is deleted", bot.html.escape(old.name) in text and old.download_dir in text, True)
-check("and where each one is and how big, to compare them", (bot.size_and_dir(old) in text, bot.size_and_dir(new) in text), (True, True))
-check("and the name the new one takes", bot.html.escape(MOVIE_RENAMED) in text and bot.html.escape(new.name) in text, True)
+check("and where each one is and how big, to compare them", [bot.with_table(f"<b>{bot.html.escape(t.name)}</b>", bot.where_rows(t.download_dir, t.total_size)).rsplit("\n", 1)[0] in text for t in (old, new)], [True, True])
+check("and the name the new one takes", text.endswith(stays_text(new, MOVIE_RENAMED)), True)
+check("that it will be now is said of the one deleted, before the one that stays",
+	text.index(old.download_dir) < text.index(bot.get_text("REPLACE_PICK_WHEN_NOW")) < text.index(bot.get_text("REPLACE_STAYS")), True)
 check("it confirms or goes back", [buttons(markup)[0][:len("replaceOk|r")], buttons(markup)[1]], ["replaceOk|r", f"replaceNo|{new.id}"])
 check("in green only the one that confirms", [b.style for row in markup.keyboard for b in row], ["success", None, None])
 ok_call = buttons(markup)[0]
@@ -2002,7 +2016,7 @@ check("going back shows the notice again", (text, buttons(markup)),
 text, markup = press_call(ok_call)
 check("confirming deletes the previous one with its data", removals(), [("remove_torrents", [old.id], True)])
 check("and renames the new one", CLIENT.torrents[new.id].name, MOVIE_RENAMED)
-check("the notice tells it", text, f"{completed_text(MOVIE_NAME)}\n\n{replaced_text([old], MOVIE_RENAMED)}")
+check("the notice tells it", text, completed_replacing_text([old]))
 check("with no buttons left", markup, None)
 text, _ = press("replace", new.id)
 check("pressing again finds nothing to replace", bot.get_text("REPLACE_NOTHING") in text, True)
@@ -2100,12 +2114,16 @@ def scheduled_text(names, when, stalled=False):
 	return f"{bot.get_text('REPLACE_SCHEDULED', bot.names_text(names), when)}\n{hint}"
 
 
-def due_text(name, told):
-	return f"{bot.get_text('REPLACE_DUE', bot.html.escape(name))}\n\n{told}"
+def due_text(name, told, renamed=None):
+	return "\n".join([bot.get_text("REPLACE_DUE", bot.html.escape(name))] + ([renamed_table(renamed)] if renamed else []) + [told])
+
+
+def by_hand_text(name, told, renamed=None):
+	return "\n".join([bot.get_text("REPLACED_BY_HAND", bot.html.escape(name))] + ([renamed_table(renamed)] if renamed else []) + [told])
 
 
 def kept_text(old):
-	return bot.get_text("REPLACED_KEPT_NAME", bot.get_text("REPLACED_OLD_NAMED", bot.html.escape(old.name), bot.sizeof_fmt(old.total_size), old.download_dir))
+	return bot.get_text("REPLACED_NAMED", bot.html.escape(old.name), old.download_dir, bot.sizeof_fmt(old.total_size))
 
 
 def pending(torrent):
@@ -2132,7 +2150,7 @@ CLIENT.torrents[old.id].seeding_time = 7 * DAY
 states = poll(states)
 check("once it has seeded the minimum it is deleted with its data", removals(), [("remove_torrents", [old.id], True)])
 check("the new one takes the name", CLIENT.torrents[new.id].name, MOVIE_RENAMED)
-check("and it is told", texts()[1:], [due_text(MOVIE_NAME, replaced_text([old], MOVIE_RENAMED))])
+check("and it is told", texts()[1:], [due_text(MOVIE_NAME, replaced_text([old]), MOVIE_RENAMED)])
 check("nothing is left written down", bot.pending_replaces.entries(), {})
 states = poll(states)
 check("it is done only once", (len(NOTIFIED), len(removals())), (2, 1))
@@ -2145,7 +2163,7 @@ new = CLIENT.put(movie())
 finish(new, poll(None))
 check("an old one that has seeded the minimum is replaced on completion", (removals(), bot.pending_replaces.entries()),
 	([("remove_torrents", [old.id], True)], {}))
-check("told as ever", texts(), [f"{completed_text(MOVIE_NAME)}\n\n{replaced_text([old], MOVIE_RENAMED)}"])
+check("told as ever", texts(), [completed_replacing_text([old])])
 
 # The add tells about the wait too
 fresh(auto_rename=True, auto_replace=True)
@@ -2186,7 +2204,7 @@ states = finish(new, poll(None))
 check("with a minimum it is offered all the same", texts(), [offer_text(new.name, MOVIE_RENAMED)])
 text, markup = press("replace", new.id)
 check("the confirmation tells it will not be deleted yet, and that it will be done by itself",
-	f"{bot.get_text('REPLACE_CONFIRM_LATER', when_in(6))}\n{bot.get_text('REPLACE_SCHEDULED_HINT')}" in text, True)
+	f"{bot.get_text('REPLACE_PICK_WHEN_LATER', when_in(6))}\n{bot.get_text('REPLACE_SCHEDULED_HINT')}" in text, True)
 text, markup = press_call(buttons(markup)[0])
 check("confirming deletes nothing yet", (removals(), renames()), ([], []))
 check("and tells when it will", (text, markup), (f"{completed_text(new.name)}\n\n{scheduled_text([old.name], when_in(6))}", None))
@@ -2197,7 +2215,7 @@ fresh(auto_rename=True)
 old = seeded_old(1)
 new = CLIENT.put(movie())
 text, _ = press("replace", new.id)
-check("with no minimum the confirmation says nothing of a wait", bot.get_text("REPLACE_CONFIRM_LATER", "")[:8] in text, False)
+check("with no minimum the confirmation says nothing of a wait", (bot.get_text("REPLACE_PICK_WHEN_LATER", "")[:5] in text, bot.get_text("REPLACE_PICK_WHEN_NOW") in text), (False, True))
 
 # An old one that is not seeding: its time does not go by, and the screen says so
 fresh(auto_rename=True, auto_replace=True)
@@ -2255,7 +2273,7 @@ CLIENT.torrents[old.id].status = TorrentStatus.PAUSED
 states = poll(states)
 check("stopped at its limit, it is not removed keeping its files: it is replaced, data and all",
 	removals(), [("remove_torrents", [old.id], True)])
-check("told as the replacement it is", texts()[1:], [due_text(MOVIE_NAME, replaced_text([old], MOVIE_RENAMED))])
+check("told as the replacement it is", texts()[1:], [due_text(MOVIE_NAME, replaced_text([old]), MOVIE_RENAMED)])
 bot_settings.set("auto_remove_ratio", False)
 bot_settings.set("notify_ratio_reached", True)
 FakeClient.supports_ratio_limit = False
@@ -2376,7 +2394,7 @@ CLIENT.fail_remove = None
 states = poll(states)
 check("and done when the manager lets it", (sorted(CLIENT.torrents), CLIENT.torrents[new.id].name, bot.pending_replaces.entries()),
 	([new.id], MOVIE_RENAMED, {}))
-check("which is told", texts()[2:], [due_text(MOVIE_NAME, replaced_text([old], MOVIE_RENAMED))])
+check("which is told", texts()[2:], [due_text(MOVIE_NAME, replaced_text([old]), MOVIE_RENAMED)])
 
 # One already going away with another torrent is not offered to a third: the one
 # taking its place is, which starts a chain, and only when confirmed
@@ -2414,13 +2432,13 @@ pick = buttons(markup)[0]
 text, markup = press_call(pick)
 check("picking one asks first, telling what is deleted and when",
 	(bot.html.escape(old.name) in text, old.download_dir in text, bot.get_text("REPLACE_PICK_WHEN_NOW") in text), (True, True, True))
-check("and that the new one keeps its name", bot.get_text("REPLACE_PICK_KEEPS", bot.html.escape(new.name)) in text, True)
+check("and that the new one keeps its name", text.endswith(stays_text(new)), True)
 check("it confirms or goes back to the torrent", [b.split("|")[0] for b in buttons(markup)], ["rpOk", "info", "cerrar"])
 check("asking deletes nothing", removals(), [])
 text, markup = press_call(buttons(markup)[0])
 check("confirming deletes the one picked, with its data", removals(), [("remove_torrents", [old.id], True)])
 check("the new one keeps the name it had", (renames(), CLIENT.torrents[new.id].name), ([], "Film Remastered.mkv"))
-check("and it is told, naming what was deleted", text, kept_text(old))
+check("and it is told, naming what was deleted", text, by_hand_text(new.name, kept_text(old)))
 check("with the way back to the torrent", buttons(markup)[0], bot.build_call("info", new.id, "all", "0"))
 text, _ = press_call(pick)
 check("the same button afterwards finds the torrent gone", (text, len(removals())), (bot.get_text("TORRENT_NOT_FOUND"), 1))
@@ -2486,10 +2504,10 @@ new = CLIENT.put(movie(progress=100.0))
 _, markup = bot.build_replace_pick(new.id, "all", "0", "movie")
 text, markup = press_call(buttons(markup)[0])
 check("picking the one that has its name tells the new one will take it",
-	bot.get_text("REPLACE_PICK_RENAMES", bot.html.escape(new.name), bot.html.escape(MOVIE_RENAMED)) in text, True)
+	stays_text(new, MOVIE_RENAMED) in text, True)
 text, _ = press_call(buttons(markup)[0])
 check("and it does", (removals(), CLIENT.torrents[new.id].name, text),
-	([("remove_torrents", [old.id], True)], MOVIE_RENAMED, replaced_text([old], MOVIE_RENAMED)))
+	([("remove_torrents", [old.id], True)], MOVIE_RENAMED, by_hand_text(MOVIE_NAME, replaced_text([old]), MOVIE_RENAMED)))
 
 # By hand with a manager that cannot rename (Download Station): it replaces all the same, nothing is renamed
 fresh(supports_rename=False)
@@ -2497,9 +2515,9 @@ old = seeded_old(1)
 new = CLIENT.put(movie(progress=100.0))
 _, markup = bot.build_replace_pick(new.id, "all", "0", "movie")
 text, markup = press_call(buttons(markup)[0])
-check("a manager that cannot rename never tells of a new name", bot.get_text("REPLACE_PICK_KEEPS", bot.html.escape(new.name)) in text, True)
+check("a manager that cannot rename never tells of a new name", text.endswith(stays_text(new)), True)
 text, _ = press_call(buttons(markup)[0])
-check("and replaces by hand without renaming", (removals(), renames(), text), ([("remove_torrents", [old.id], True)], [], kept_text(old)))
+check("and replaces by hand without renaming", (removals(), renames(), text), ([("remove_torrents", [old.id], True)], [], by_hand_text(new.name, kept_text(old))))
 fresh(supports_rename=False)
 minimum(7)
 old = seeded_old(1)
@@ -2765,7 +2783,7 @@ for b_days in (8, 1):
 	text, markup = pick(a, b)
 	if b_days == 8:
 		check("the confirmation tells the name it will end up with",
-			bot.get_text("REPLACE_PICK_RENAMES", bot.html.escape(a.name), bot.html.escape(MOVIE_RENAMED)) in text, True)
+			stays_text(a, MOVIE_RENAMED) in text, True)
 		press_call(buttons(markup)[0])
 		check("not taken while another has it", (CLIENT.torrents[a.id].name, pending(a)["name"]), (a.name, MOVIE_RENAMED))
 		CLIENT.torrents[c.id].seeding_time = 7 * DAY
@@ -2774,7 +2792,7 @@ for b_days in (8, 1):
 
 	else:
 		check("the confirmation tells it too when the end goes first",
-			bot.get_text("REPLACE_PICK_RENAMES", bot.html.escape(a.name), bot.html.escape(MOVIE_RENAMED)) in text, True)
+			stays_text(a, MOVIE_RENAMED) in text, True)
 		press_call(buttons(markup)[0])
 		CLIENT.torrents[c.id].seeding_time = 7 * DAY
 		states = poll(states)
@@ -2872,12 +2890,12 @@ old = seeded_old(8, name="Old.Film.1999.720p.mkv")
 new = CLIENT.put(movie(name="Film Remastered.mkv", progress=100.0))
 read_before = bot.schedule_replace(new, [old])
 bot.cancel_pending_of(new.id)
-check("a replacement called off after the monitor read it is not done", (bot.run_pending_replace(new.id, read_before), removals()), (None, []))
+check("a replacement called off after the monitor read it is not done", (bot.run_pending_replace(new.id, read_before, []), removals()), (None, []))
 changed = bot.schedule_replace(new, [old])
 other = seeded_old(8, name="Another.Old.1999.mkv", directory="/media/other")
 bot.schedule_replace(new, [other])
-check("nor one that has changed since: what the monitor read is not what there is", (bot.run_pending_replace(new.id, changed), removals()), (None, []))
-check("what there is now is done whole", (bot.run_pending_replace(new.id, pending(new)) is not None, removals()),
+check("nor one that has changed since: what the monitor read is not what there is", (bot.run_pending_replace(new.id, changed, []), removals()), (None, []))
+check("what there is now is done whole", (bot.run_pending_replace(new.id, pending(new), []) is not None, removals()),
 	(True, [("remove_torrents", sorted([old.id, other.id]), True)]))
 
 # The state keeps each torrent replaced by one at most, and no chain closed on itself
@@ -3019,7 +3037,7 @@ new = CLIENT.put(movie(name="Film Remastered.mkv", progress=100.0))
 old.added_date, new.added_date = 1700000000, 1700001000
 bot.schedule_replace(new, [old])
 CLIENT.torrents[old.id].added_date = 1700500000
-told = bot.run_pending_replace(new.id, pending(new))
+told = bot.run_pending_replace(new.id, pending(new), [])
 check("an id that names another torrent now (the bot was not there to see it change) is never deleted",
 	(removals(), bot.pending_replaces.entries(), told),
 	([], {}, bot.get_text("REPLACE_CANCELLED_OLD_GONE", bot.html.escape(new.name), bot.names_text([old.name]))))
@@ -3485,7 +3503,7 @@ check("a manager that never answers is not asked for ever", (tries, NOTIFIED), (
 
 def auto_removed_text(torrent, reason=None):
 	reason = reason or bot.get_text("LIMIT_REACHED_RATIO", bot.decimal(f"{torrent.ratio_limit:g}"))
-	return bot.get_text("NOTIFY_AUTO_REMOVED", bot.html.escape(torrent.name), reason, bot.html.escape(torrent.download_dir))
+	return bot.with_table(bot.get_text("NOTIFY_AUTO_REMOVED", bot.html.escape(torrent.name), reason), bot.where_rows(torrent.download_dir, torrent.total_size))
 
 
 def removals():
@@ -3781,9 +3799,9 @@ import json
 import re
 locales = {lang: json.load(open(os.path.join(REPO, "locale", f"{lang}.json"), encoding="utf-8")) for lang in ("es", "en")}
 for key in ("BUTTON_SETTING_AUTO_REPLACE", "SETTINGS_AUTO_REPLACE", "REPLACE_MODE_AUTO", "REPLACE_MODE_ASK",
-			"REPLACE_HINT_AUTO", "REPLACE_HINT_ASK", "REPLACE_OFFER", "BUTTON_REPLACE", "REPLACE_CONFIRM", "REPLACE_ITEM",
+			"REPLACE_HINT_AUTO", "REPLACE_HINT_ASK", "REPLACE_OFFER", "BUTTON_REPLACE", "REPLACE_CONFIRM", "ADD_REPLACE_OFFER",
 			"BUTTON_REPLACE_CONFIRM", "REPLACING", "REPLACED", "REPLACED_NOT_RENAMED", "BUTTON_REPLACE_SKIP",
-			"REPLACED_OLD_ONE", "REPLACED_OLD_MANY", "REPLACE_NOTHING", "REPLACE_FAILED",
+			"REPLACED_NAMED", "REPLACED_BY_HAND", "REPLACE_GOES", "REPLACE_STAYS", "REPLACE_STAYS_NAMED", "REPLACE_NEW_NAME", "REPLACE_NOTHING", "REPLACE_FAILED",
 			"BUTTON_SETTING_NOTIFY_EXTERNAL", "BUTTON_SETTING_AUTO_RENAME_EXTERNAL", "BUTTON_SETTING_AUTO_RENAME_FILES",
 			"NOTIFY_EXTERNAL_ADDED", "SETTINGS_AUTO_RENAME", "SETTINGS_AUTO_RENAME_ON", "AUTO_RENAME_SCOPE_TORRENT",
 			"AUTO_RENAME_SCOPE_FILES", "AUTO_RENAME_SOURCE_BOT", "AUTO_RENAME_SOURCE_ALL",
@@ -3884,7 +3902,7 @@ states = finish(new, poll(None))
 CLIENT.get_torrent = _real_client_get
 CLIENT.remove_torrents = _real_client_remove
 check("a manager busy right after the delete does not stop the rename", CLIENT.torrents[new.id].name, MOVIE_RENAMED)
-check("nor the notice of what was done", any(replaced_text([old], MOVIE_RENAMED) in t for t in texts()), True)
+check("nor the notice of what was done", completed_replacing_text([old]) in texts(), True)
 
 # Each subtitle is renamed once, with the video it goes with: the longest
 # name of its folder, the first one on a tie

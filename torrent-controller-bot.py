@@ -4272,6 +4272,17 @@ def mover_occupied(source):
 	return None if sizes is None else mover_occupied_bytes(sizes)
 
 
+def mover_table(text_key, torrents, rule, free=-1):
+	"""A move of the mover in a table: what is moved, as text_key puts it, and
+	from where to where. With the free space of the source, also what it will be"""
+	size = mover_size_bytes(torrents)
+	rows = [[get_text(text_key), f"<b>{mover_count(len(torrents))}</b> · {sizeof_fmt(size)}"],
+			mover_dir_row("MOVER_SOURCE", rule["source"], free), mover_dir_row("MOVER_TARGET", rule["target"], -1)]
+	if free >= 0:
+		rows.append([get_text("MOVER_LEFT"), get_text("MOVER_LEFT_FREE", sizeof_fmt(free + size))])
+	return rich_text.table(rows)
+
+
 def mover_told(torrents, rule):
 	"""The torrents of a move in its notice, folded when they are many: how
 	many and how big has just been said"""
@@ -4285,7 +4296,6 @@ def mover_job(plan, sent, chat_id, thread_id):
 	failure, or a move that freed nothing, the mover is turned off: the next
 	pass would only run into the same"""
 	rule = plan.rule
-	source, target = html.escape(rule["source"]), html.escape(rule["target"])
 	ordered, failed = [], {}
 	before = mover_source_sizes(rule["source"])
 	for target_dir, group in auto_mover.group_by_target(plan.units, rule["source"], rule["target"]):
@@ -4302,7 +4312,7 @@ def mover_job(plan, sent, chat_id, thread_id):
 	mover_restart(stopped)
 	blocks = [get_text("SETTINGS_MOVER_TITLE")]
 	if moved:
-		blocks.append(f"{get_text('MOVER_DONE', mover_count(len(moved)), mover_size(moved), source, target)}\n{mover_told(moved, rule)}")
+		blocks.append(f"{mover_table('MOVER_DONE', moved, rule)}\n{mover_told(moved, rule)}")
 	not_moved = [torrent for torrent in plan.torrents if str(torrent.id) in failed]
 	if not_moved:
 		blocks.append(f"{get_text('MOVER_FAILED', mover_count(len(not_moved)))}\n{mover_listing(not_moved, reasons=failed)}")
@@ -4351,10 +4361,6 @@ def mover_job(plan, sent, chat_id, thread_id):
 			send_message(chat_id, f"{get_text('SETTINGS_MOVER_TITLE')}\n\n{get_text('MOVER_NO_GAIN', sizeof_fmt(plan.free), sizeof_fmt(free))}", thread_id=thread_id)
 
 
-def mover_size(torrents):
-	return sizeof_fmt(mover_size_bytes(torrents))
-
-
 def mover_size_bytes(torrents):
 	"""What the torrents take on disk, the ones sharing their data counted once"""
 	seen, total = set(), 0
@@ -4382,8 +4388,7 @@ def run_auto_mover(force=False, chat_id=None, thread_id=None, message_id=None):
 	debug(f"Automatic mover: {sizeof_fmt(plan.free)} free in {rule['source']}, moving {len(plan.torrents)} torrents to {rule['target']}")
 	text = "\n\n".join([
 		get_text("SETTINGS_MOVER_TITLE"),
-		f"{get_text('MOVER_MOVING', mover_count(len(plan.torrents)), sizeof_fmt(plan.size), html.escape(rule['source']), html.escape(rule['target']), sizeof_fmt(plan.free), sizeof_fmt(plan.free + plan.size))}"
-		f"\n{mover_told(plan.torrents, rule)}",
+		f"{mover_table('MOVER_MOVING', plan.torrents, rule, plan.free)}\n{mover_told(plan.torrents, rule)}",
 		*mover_short_text(plan),
 		get_text("MOVER_MOVING_WAIT")])
 	if message_id and not _edit(chat_id, message_id, text, None)[1]:
@@ -4505,13 +4510,11 @@ def mover_outcome_text(plan):
 	if plan.outcome == "none":
 		return f"{get_text('MOVER_NONE', sizeof_fmt(plan.free), source)}\n{mover_skipped_list(plan) or rich_text.bullets([get_text('MOVER_NONE_EMPTY')])}"
 	if plan.outcome in ("same_disk", "target_full"):
-		# Nothing will be moved: what it would be is told without the room it would leave
-		due = get_text("MOVER_DUE", sizeof_fmt(plan.free), source, mover_count(len(plan.torrents)), sizeof_fmt(plan.size))
 		why = (get_text("MOVER_SAME_DISK") if plan.outcome == "same_disk"
 			else get_text("MOVER_TARGET_FULL", html.escape(rule["target"]), sizeof_fmt(plan.target_free)))
-		return f"{due}\n{mover_listing(plan.torrents, rule)}\n\n{why}"
-	would = get_text("MOVER_WOULD_MOVE", sizeof_fmt(plan.free), source, mover_count(len(plan.torrents)), sizeof_fmt(plan.size), sizeof_fmt(plan.free + plan.size))
-	return "\n\n".join([f"{would}\n{mover_listing(plan.torrents, rule)}"] + mover_short_text(plan))
+		# Nothing will be moved: without the room it would leave
+		return f"{mover_table('MOVER_DUE', plan.torrents, rule)}\n{mover_listing(plan.torrents, rule)}\n\n{why}"
+	return "\n\n".join([f"{mover_table('MOVER_WOULD_MOVE', plan.torrents, rule, plan.free)}\n{mover_listing(plan.torrents, rule)}"] + mover_short_text(plan))
 
 
 def mover_unknown_text():
@@ -5173,7 +5176,7 @@ def deferred_auto_rename(torrent_id, original_name, chat_id=None, thread_id=None
 			notify(get_text("NOTIFY_AUTO_RENAME_FAILED", html.escape(original_name), html.escape(str(e))), chat_id, thread_id)
 			return
 		if renamed:
-			notify(get_text("NOTIFY_AUTO_RENAMED", html.escape(original_name), html.escape(renamed)), chat_id, thread_id)
+			notify(with_table(get_text("NOTIFY_AUTO_RENAMED", html.escape(original_name)), [renamed_row(renamed)]), chat_id, thread_id)
 		if duplicate:
 			hint = replace_hint(duplicate)
 			notify(f"🧲 <b>{html.escape(original_name)}</b>\n{hint}" if hint
@@ -5183,6 +5186,11 @@ def deferred_auto_rename(torrent_id, original_name, chat_id=None, thread_id=None
 		return
 	warning(f"Auto-rename gave up for {original_name}: the metadata never arrived")
 	notify(get_text("NOTIFY_AUTO_RENAME_GAVE_UP", html.escape(original_name)), chat_id, thread_id)
+
+
+def renamed_row(name):
+	"""The row of the table of a notice that tells the new name of its torrent"""
+	return [get_text("ADD_AUTO_RENAMED"), f"<b>{html.escape(name)}</b>"]
 
 
 def auto_rename_lines(torrent, asked=False):
@@ -5195,7 +5203,7 @@ def auto_rename_lines(torrent, asked=False):
 		files_renamed = auto_rename_torrent_files(torrent) if bot_settings.get("auto_rename_files") else None
 		renamed, duplicate = auto_rename_torrent(torrent)
 		if renamed:
-			rows.append([get_text("ADD_AUTO_RENAMED"), f"<b>{html.escape(renamed)}</b>"])
+			rows.append(renamed_row(renamed))
 		if duplicate and not asked:
 			lines.append(replace_hint(duplicate) or get_text("ADD_AUTO_RENAME_DUPLICATE", html.escape(duplicate)))
 		if files_renamed:
@@ -5587,24 +5595,26 @@ def inherit_replaces(torrent, previous, suggested):
 	return suggested, [get_text("REPLACE_INHERITED", names)]
 
 
-def replace_torrents(torrent, previous, suggested):
+def replaced_line(old, name):
+	"""What tells that a torrent took the place of old: by where old was and
+	how big, and by its name too unless it is the one the torrent takes"""
+	where, size = html.escape(old.download_dir or ""), sizeof_fmt(old.total_size)
+	if name and name_key(old.name) == name_key(name):
+		return get_text("REPLACED", where, size)
+	return get_text("REPLACED_NAMED", html.escape(old.name), where, size)
+
+
+def replace_torrents(torrent, previous, suggested, rows):
 	"""Deletes previous, with their data, and then gives torrent the name
 	suggested (its subfolders and files too when the automatic rename includes
 	them); None leaves it with the name it has. The manager deletes in the
 	background and the old files can still be on disk when the rename runs,
 	so the rename is retried for a while.
+	rows are the ones of the table the text goes under: the new name is added.
 	Returns (done, text): whether the torrents were deleted (None when they
 	never will be, the manager refuses for good), and what to tell"""
 	torrent_id = torrent.id
-	# The name is the one the new torrent takes, so where and how big tell the
-	# old one apart. One with a name of its own is told by it
-	if len(previous) > 1:
-		removed = get_text("REPLACED_OLD_MANY", len(previous))
-	elif suggested and name_key(previous[0].name) == name_key(suggested):
-		removed = get_text("REPLACED_OLD_ONE", sizeof_fmt(previous[0].total_size), html.escape(previous[0].download_dir or ""))
-	else:
-		removed = get_text("REPLACED_OLD_NAMED", html.escape(previous[0].name), sizeof_fmt(previous[0].total_size),
-						html.escape(previous[0].download_dir or ""))
+	lines = [replaced_line(old, suggested) for old in previous]
 	try:
 		client.remove_torrents([t.id for t in previous], delete_data=True)
 	except TorrentClientError as e:
@@ -5616,34 +5626,35 @@ def replace_torrents(torrent, previous, suggested):
 	name_the_ones_above(torrent, previous)
 	wait_until_removed([t.id for t in previous])
 	if not suggested or suggested == torrent.name:
-		return True, "\n".join([get_text("REPLACED_KEPT_NAME", removed)] + inherited)
-	lines = [get_text("REPLACED", html.escape(suggested), removed)] + inherited
+		return True, "\n".join(lines + inherited)
 	try:
 		# The contents go first, see auto_rename_torrent_files
 		if auto_rename_enabled() and bot_settings.get("auto_rename_files"):
 			files_renamed = auto_rename_torrent_files(client.get_torrent(torrent_id) or torrent)
 			if files_renamed:
-				lines.append(files_renamed)
+				inherited.append(files_renamed)
 	except TorrentClientError as e:
 		warning(f"Cannot rename the contents of {torrent.name} after replacing: {e}")
 	for attempt in range(REPLACE_WAIT_ATTEMPTS):
 		try:
 			client.rename_torrent(torrent_id, suggested)
+			rows.append(renamed_row(suggested))
 			break
 		except TorrentClientError as e:
 			if attempt == REPLACE_WAIT_ATTEMPTS - 1:
 				warning(f"Cannot rename {torrent.name} to {suggested} after replacing: {e}")
-				lines[0] = get_text("REPLACED_NOT_RENAMED", html.escape(suggested), removed, html.escape(str(e)))
-				return True, "\n".join(lines)
+				lines.append(get_text("REPLACED_NOT_RENAMED", html.escape(suggested), html.escape(str(e))))
+				break
 			time.sleep(REPLACE_WAIT_DELAY)
-	return True, "\n".join(lines)
+	return True, "\n".join(lines + inherited)
 
 
-def replace_previous(torrent_id, only=None):
+def replace_previous(torrent_id, rows, only=None):
 	"""Deletes, with their data, the torrents that have the name torrent_id
 	should take, and renames it to that name, see replace_torrents. only, when
 	given, are the ids a confirmation listed: nothing else is deleted, whatever
-	has turned up since. Returns the text telling what was done"""
+	has turned up since. rows, as in replace_torrents. Returns the text telling
+	what was done"""
 	try:
 		torrent = client.get_torrent(torrent_id)
 		suggested, previous = replace_targets(torrent) if torrent else (None, [])
@@ -5654,7 +5665,7 @@ def replace_previous(torrent_id, only=None):
 		previous = [t for t in previous if str(t.id) in only]
 	if not previous:
 		return get_text("REPLACE_NOTHING")
-	return replace_torrents(torrent, previous, suggested)[1]
+	return replace_torrents(torrent, previous, suggested, rows)[1]
 
 
 # ---------------------------------------------------------------------------
@@ -5825,10 +5836,11 @@ def changed_since(torrent, torrent_id, entry):
 	return before > 0 and abs(added_timestamp(torrent.added_date) - before) > ADDED_AGAIN_SECONDS
 
 
-def run_pending_replace(new_id, entry):
+def run_pending_replace(new_id, entry, rows):
 	"""Does a scheduled replacement if its time has come. Returns what to tell,
 	None when there is nothing to: it is not time yet, it cannot be looked at
-	now, or it failed again. Only what it was scheduled with is deleted"""
+	now, or it failed again. Only what it was scheduled with is deleted. rows,
+	as in replace_torrents"""
 	torrent = client.get_torrent(new_id)
 	olds = [client.get_torrent(old_id) for old_id in entry["old"]]
 	if torrent is None or any(old is None for old in olds):
@@ -5872,7 +5884,7 @@ def run_pending_replace(new_id, entry):
 	claimed = pending_replaces.claim(new_id, entry["old"])
 	if claimed is None:
 		return None
-	done, text = replace_torrents(torrent, olds, suggested)
+	done, text = replace_torrents(torrent, olds, suggested, rows)
 	if done:
 		_pending_failed.discard(new_id)
 		count_usage("replace_scheduled_done")
@@ -5974,9 +5986,10 @@ def check_pending_replace(new_id, entry, listed):
 	until, key = _pending_recheck.get(new_id, (0, None))
 	if time.time() < until and key == pending_wait_key(entry):
 		return
-	told = run_pending_replace(new_id, entry)
+	rows = []
+	told = run_pending_replace(new_id, entry, rows)
 	if told:
-		notify(f"{get_text('REPLACE_DUE', html.escape(listed[new_id].name))}\n\n{told}")
+		notify(with_table(get_text("REPLACE_DUE", html.escape(listed[new_id].name)), rows, told))
 
 
 def check_pending_replaces(torrents):
@@ -6232,19 +6245,13 @@ def build_replace_pick_confirm(ctx_id, index):
 	if problem:
 		return problem, back_close_markup(back)
 	when, now = replace_when(torrent, [old])
-	lines = [get_text("REPLACE_PICK_CONFIRM"),
-			get_text("REPLACE_ITEM", html.escape(old.name), html.escape(old.download_dir or ""), sizeof_fmt(old.total_size)),
-			get_text("REPLACE_PICK_WHEN_NOW") if now else f"{get_text('REPLACE_PICK_WHEN_LATER', when)}\n{replace_later_hint(torrent, [old])}", ""]
-	name = replace_name(torrent, replace_chain_names([old]))
-	if name:
-		lines.append(get_text("REPLACE_PICK_RENAMES", html.escape(torrent.name), html.escape(name)))
-	else:
-		lines.append(get_text("REPLACE_PICK_KEEPS", html.escape(torrent.name)))
-	lines.append(replace_chain_notes(torrent, [old]))
+	when = get_text("REPLACE_PICK_WHEN_NOW") if now else f"{get_text('REPLACE_PICK_WHEN_LATER', when)}\n{replace_later_hint(torrent, [old])}"
+	text = (f"{get_text('REPLACE_PICK_CONFIRM')}\n\n{replace_sides(torrent, [old], replace_name(torrent, replace_chain_names([old])), when)}"
+			f"{replace_chain_notes(torrent, [old])}")
 	markup = InlineKeyboardMarkup(row_width=1)
 	markup.add(InlineKeyboardButton(get_text("BUTTON_REPLACE_CONFIRM"), callback_data=build_call("rpOk", ctx_id, index), style=STYLE_ON))
 	markup.row(*back_close_row(back))
-	return "\n".join(lines).rstrip(), markup
+	return text, markup
 
 
 def replace_picked(chat_id, message_id, ctx_id, index, thread_id=None):
@@ -6270,7 +6277,10 @@ def replace_picked(chat_id, message_id, ctx_id, index, thread_id=None):
 		edit_message(chat_id, message_id, schedule_and_tell(torrent, [old]), back_close_markup(back))
 		return
 	edit_message(chat_id, message_id, get_text("REPLACING"))
-	_, text = replace_torrents(torrent, [old], replace_name(torrent, [old.name]))
+	rows = []
+	done, text = replace_torrents(torrent, [old], replace_name(torrent, [old.name]), rows)
+	if done:
+		text = with_table(get_text("REPLACED_BY_HAND", html.escape(torrent.name)), rows, text)
 	edit_message(chat_id, message_id, text, back_close_markup(back))
 
 
@@ -6289,15 +6299,12 @@ def show_replace(chat_id, message_id, torrent_id, confirm):
 	elif not confirm:
 		edit_message(chat_id, message_id, *replace_offer(torrent, suggested, previous))
 	else:
-		items = replace_items(previous)
-		if suggested == torrent.name:
-			text = get_text("REPLACE_CONFIRM_KEEPS", items, html.escape(torrent.name), size_and_dir(torrent))
-		else:
-			text = get_text("REPLACE_CONFIRM", items, html.escape(torrent.name), html.escape(suggested), size_and_dir(torrent))
-		text += replace_chain_notes(torrent, previous)
+		when = get_text("REPLACE_PICK_WHEN_NOW")
 		if replace_wait(previous)[0] > 0:
 			# Not deleted on confirming: said before it is asked
-			text += f"\n\n{get_text('REPLACE_CONFIRM_LATER', replace_when(torrent, previous)[0])}\n{replace_later_hint(torrent, previous)}"
+			when = f"{get_text('REPLACE_PICK_WHEN_LATER', replace_when(torrent, previous)[0])}\n{replace_later_hint(torrent, previous)}"
+		text = (f"{get_text('REPLACE_CONFIRM')}\n\n{replace_sides(torrent, previous, None if suggested == torrent.name else suggested, when)}"
+				f"{replace_chain_notes(torrent, previous)}")
 		replace_ctx = new_action_context("r", torrent_id=str(torrent.id), previous=[str(t.id) for t in previous])
 		markup = InlineKeyboardMarkup(row_width=1)
 		markup.add(InlineKeyboardButton(get_text("BUTTON_REPLACE_CONFIRM"), callback_data=build_call("replaceOk", replace_ctx), style=STYLE_ON))
@@ -6305,10 +6312,11 @@ def show_replace(chat_id, message_id, torrent_id, confirm):
 		edit_message(chat_id, message_id, text, markup)
 
 
-def replace_confirmed(torrent, only):
+def replace_confirmed(torrent, only, rows):
 	"""What pressing the confirmation of a replacement does, as the text that
 	tells it: the torrents it listed (only) are deleted now, or written down
-	for the monitor while they have not seeded the minimum"""
+	for the monitor while they have not seeded the minimum. rows, as in
+	replace_torrents"""
 	try:
 		full = client.get_torrent(torrent.id)
 		suggested, previous = replace_targets(full) if full else (None, [])
@@ -6320,25 +6328,26 @@ def replace_confirmed(torrent, only):
 		return get_text("REPLACE_NOTHING")
 	# Only the seeding is waited for: the button comes with the completion notice
 	if replace_wait(previous)[0] <= 0:
-		return replace_torrents(full, previous, suggested)[1]
+		return replace_torrents(full, previous, suggested, rows)[1]
 	return schedule_and_tell(full, previous, suggested)
 
 
-def size_and_dir(torrent):
-	"""Where a torrent is and how big, as the notices tell it"""
-	return get_text("TORRENT_WHERE", html.escape(torrent.download_dir or ""), sizeof_fmt(torrent.total_size))
+def with_table(text, rows, *rest):
+	"""A text with its details in a table under it, and what goes after"""
+	return "\n".join(part for part in (text, rich_text.table(rows), *rest) if part)
 
 
 def where_rows(download_dir, size):
-	"""The same in the table of a notice. A magnet has no size until its
-	metadata arrives"""
+	"""Where a torrent is and how big, in a table. A magnet has no size until
+	its metadata arrives"""
 	rows = [[get_text("INFO_DIR"), rich_text.copyable(download_dir or "")]]
 	return rows + [[get_text("INFO_SIZE"), sizeof_fmt(size)]] if size and size > 0 else rows
 
 
-def completed_text(torrent):
-	"""The completion notice, before whatever goes with it"""
-	return f"{get_text('NOTIFY_COMPLETED', html.escape(torrent.name or ''))}\n{rich_text.table(where_rows(torrent.download_dir, torrent.total_size))}"
+def completed_text(torrent, rows=()):
+	"""The completion notice, before whatever goes with it. rows are what its
+	table tells besides where the torrent is"""
+	return with_table(get_text("NOTIFY_COMPLETED", html.escape(torrent.name or "")), where_rows(torrent.download_dir, torrent.total_size) + list(rows))
 
 
 def replace_offer(torrent, suggested, previous=None):
@@ -6356,9 +6365,21 @@ def replace_offer(torrent, suggested, previous=None):
 	return text, markup
 
 
+def replace_sides(torrent, previous, name, when):
+	"""What a confirmed replacement deletes, and when, and what stays: in the
+	same rows, to compare them. name is the one torrent takes, None when it
+	keeps its own"""
+	goes = [with_table(f"<b>{html.escape(old.name)}</b>", where_rows(old.download_dir, old.total_size)) for old in previous]
+	rows = where_rows(torrent.download_dir, torrent.total_size)
+	if name:
+		rows.append([get_text("REPLACE_NEW_NAME"), f"<b>{html.escape(name)}</b>"])
+	return "\n".join([get_text("REPLACE_GOES"), *goes, f"{when}\n", get_text("REPLACE_STAYS" if name else "REPLACE_STAYS_NAMED"),
+					with_table(f"<b>{html.escape(torrent.name)}</b>", rows)])
+
+
 def replace_items(torrents):
 	"""What a replacement would delete, one by one"""
-	return "\n".join(get_text("REPLACE_ITEM", html.escape(t.name), html.escape(t.download_dir or ""), sizeof_fmt(t.total_size)) for t in torrents)
+	return "\n".join(with_table(f"🗑️ <b>{html.escape(t.name)}</b>", where_rows(t.download_dir, t.total_size)) for t in torrents)
 
 
 def add_replace_offer(torrent):
@@ -6503,12 +6524,13 @@ def answer_add_replace(chat_id, message_id, command, args, message_html, kept):
 	tell(schedule_and_tell(torrent, previous, suggested) if previous else get_text("REPLACE_NOTHING"))
 
 
-def completed_pending_text(torrent, entry):
+def completed_pending_text(torrent, entry, rows):
 	"""What the completion notice of a torrent with a scheduled replacement
 	adds, as (text, done): the replacement, done right now when nothing is
-	left to wait for, or when it will be. None when there is nothing to add"""
+	left to wait for, or when it will be. None when there is nothing to add.
+	rows, as in replace_torrents"""
 	try:
-		told = run_pending_replace(str(torrent.id), entry) if replace_enabled() else None
+		told = run_pending_replace(str(torrent.id), entry, rows) if replace_enabled() else None
 		if told:
 			return told, True
 		olds = [old for old in (client.get_torrent(old_id) for old_id in entry["old"]) if old is not None]
@@ -6529,16 +6551,17 @@ def handle_completed(torrent):
 	if notify_on:
 		count_usage("auto_notify_completed")
 	text = completed_text(torrent)
+	rows = []  # What a replacement done now adds to its table
 	if not replace_enabled():
 		if notify_on:
 			notify(text)
 		return
 	entry = pending_replaces.get(torrent.id)
 	if entry is not None:
-		told, done = completed_pending_text(torrent, entry)
+		told, done = completed_pending_text(torrent, entry, rows)
 		# Told even with the notice off when data was deleted
 		if told and (done or notify_on):
-			notify(f"{text}\n\n{told}")
+			notify(f"{completed_text(torrent, rows)}\n\n{told}")
 		elif notify_on:
 			notify(text)
 		return
@@ -6556,7 +6579,8 @@ def handle_completed(torrent):
 			# only the copies that made it a replacement by name: if one of them
 			# has gone by the time it is looked at again, another copy that only
 			# shares what it is must not take its place without being asked
-			notify(f"{text}\n\n{replace_previous(torrent.id, only=[str(t.id) for t in previous])}")
+			told = replace_previous(torrent.id, rows, only=[str(t.id) for t in previous])
+			notify(f"{completed_text(torrent, rows)}\n\n{told}")
 		else:
 			notify(f"{text}\n\n{schedule_and_tell(torrent, previous, suggested)}")
 	elif previous and offers:
@@ -6625,7 +6649,7 @@ def remove_at_limit(torrent, kind, reason):
 	count_usage("auto_remove_ratio")
 	debug(f"Removed {torrent.name}, which reached its {kind} limit")
 	if bot_settings.get("notify_auto_removed"):
-		notify(get_text("NOTIFY_AUTO_REMOVED", name, reason, html.escape(torrent.download_dir or "")))
+		notify(with_table(get_text("NOTIFY_AUTO_REMOVED", name, reason), where_rows(torrent.download_dir, torrent.total_size)))
 
 
 # Torrents added through the bot that the monitor has not seen yet: id -> ts.
@@ -7805,10 +7829,7 @@ def handle_pending_input(message, pending):
 		except TorrentClientError as e:
 			answer(get_text("ERROR_GENERIC", html.escape(str(e))))
 	elif action == "move":
-		name = html.escape(pending.get("name", ""))
-		dest = html.escape(text)
-		progress_text = get_text("MOVING", name, dest)
-		success_text = get_text("MOVE_OK", name, dest)
+		progress_text, success_text = move_texts(pending.get("name", ""), text)
 		deliver_move_order(chat_id, [pending["torrent_id"]], text, progress_text, success_text, message_id=message_id, thread_id=thread_id, reply_markup=back_markup)
 	elif action == "addDir":
 		pending_id = pending["pending_id"]
@@ -8054,6 +8075,13 @@ def run_move_order(deliver, ids, order, target, on_retrying=None, plain=False):
 			return told("MOVE_GIVE_UP", str(e))
 	error(f"Move order gave up after {MOVE_RETRY_ATTEMPTS} attempts: {err}")
 	return told("MOVE_GIVE_UP", err)
+
+
+def move_texts(name, new_dir, moving="MOVING", moved="MOVE_OK"):
+	"""What is told of the move of a torrent, as (while it lasts, once done)"""
+	name, where = html.escape(name), rich_text.copyable(new_dir) if new_dir else "?"
+	return (with_table(get_text(moving, name), [[get_text("MOVER_TARGET"), where]], get_text("MOVE_WAIT")),
+			with_table(get_text(moved, name), [[get_text("INFO_DIR"), where]]))
 
 
 def deliver_move_order(chat_id, ids, new_dir, progress_text, success_text, message_id=None, thread_id=None, reply_markup=None, apply=None, target=None, wrap=None, failure_markup="same"):
@@ -8725,7 +8753,7 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 				markup.add(InlineKeyboardButton(get_text("BUTTON_DELETE_KEEP_DATA"), callback_data=build_call("confirmDelete", nav_ctx, "0"), style=STYLE_DELETE))
 				markup.add(InlineKeyboardButton(get_text("BUTTON_DELETE_WITH_DATA"), callback_data=build_call("confirmDelete", nav_ctx, "1"), style=STYLE_DELETE))
 				markup.row(*back_close_row(build_call("info", torrent_id, filter_key, page)))
-				edit_message(chat_id, message_id, get_text("DELETE_CONFIRM", html.escape(torrent.name)), markup)
+				edit_message(chat_id, message_id, with_table(get_text("DELETE_CONFIRM", html.escape(torrent.name)), where_rows(torrent.download_dir, torrent.total_size)), markup)
 
 		elif command == "confirmDelete":
 			ctx = get_nav_context(args[0])
@@ -8773,9 +8801,10 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 			if torrent is None:
 				edit_message(chat_id, message_id, get_text("TORRENT_NOT_FOUND"), close_markup())
 				return
-			completed = completed_text(torrent)
-			edit_message(chat_id, message_id, f"{completed}\n\n{get_text('REPLACING')}")
-			edit_message(chat_id, message_id, f"{completed}\n\n{replace_confirmed(torrent, set(ctx['previous']))}")
+			edit_message(chat_id, message_id, f"{completed_text(torrent)}\n\n{get_text('REPLACING')}")
+			rows = []
+			told = replace_confirmed(torrent, set(ctx["previous"]), rows)
+			edit_message(chat_id, message_id, f"{completed_text(torrent, rows)}\n\n{told}")
 
 		elif command in ("rpAsk", "rpType", "rpCancel"):
 			# From the screen of a torrent: pick the one it replaces, among the
@@ -9030,8 +9059,7 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 				if new_dir is None:
 					edit_message(chat_id, message_id, get_text("ADD_EXPIRED"), back_close_markup(back_call))
 				else:
-					progress_text = get_text("MOVING", html.escape(name), html.escape(new_dir))
-					success_text = get_text("MOVE_OK", html.escape(name), html.escape(new_dir))
+					progress_text, success_text = move_texts(name, new_dir)
 					deliver_move_order(chat_id, [torrent_id], new_dir, progress_text, success_text, thread_id=thread_id, message_id=message_id, reply_markup=back_close_markup(back_call))
 			else:
 				name = torrent.name if torrent else ""
@@ -9166,15 +9194,14 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 				# Handing the location over relocates the data to the category
 				# folder, so it blocks exactly like a move does
 				back_call = build_call("info", torrent_id, filter_key, page)
-				destination = category_save_path(torrent.category) or "?"
+				destination = category_save_path(torrent.category)
 				deliver_move_order(
 					chat_id, [torrent_id], "",
-					get_text("AUTO_MANAGE_CHANGING", html.escape(torrent.name), html.escape(destination)),
-					get_text("AUTO_MANAGE_DONE", html.escape(torrent.name), html.escape(destination)),
+					*move_texts(torrent.name, destination, "AUTO_MANAGE_CHANGING", "AUTO_MANAGE_DONE"),
 					message_id=message_id, thread_id=thread_id,
 					reply_markup=back_close_markup(back_call),
 					apply=lambda: client.set_auto_managed([torrent_id], True),
-					target=f"automatic management -> {destination}")
+					target=f"automatic management -> {destination or '?'}")
 
 		elif command == "addCatPage":
 			pending_id, cat_page = args[0], int(args[1])
