@@ -36,7 +36,7 @@ import rich_text
 import telemetry
 import tracker_limits
 
-VERSION = "1.20.1"
+VERSION = "1.20.2"
 
 if LANGUAGE.lower() not in ("es", "en"):
 	error("LANGUAGE only can be ES/EN")
