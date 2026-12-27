@@ -354,6 +354,7 @@ class TorrentClient(ABC):
 	supports_ratio_limit = True  # Clients that cannot set the ratio limit of a single torrent, nor the global one
 	ratio_limit_copied_on_add = False  # The global ratio limit is copied into each torrent when added (Deluge)
 	supports_torrent_speed_limit = True  # Clients that cannot limit the speed of a single torrent
+	supports_new_folders = True  # Clients that cannot create the folder a torrent is moved or added to
 	supports_reannounce = True  # Clients that cannot ask the trackers for peers on demand
 	reports_last_activity = True  # Clients whose listing has no time of the last transfer
 	# Priorities a file can be given, FILE_SKIP included. Empty when the client

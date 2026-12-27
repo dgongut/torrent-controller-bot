@@ -159,7 +159,7 @@ reset_state()
 
 class FakeClient:
 	supports_alt_speed = True
-	supports_rename = True
+	supports_rename = supports_new_folders = True
 	supports_verify = True
 	supports_categories = False
 	supports_ratio_limit = True

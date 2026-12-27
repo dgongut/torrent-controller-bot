@@ -204,6 +204,19 @@ While it waits, the screen of both torrents says so (`🔁 Will replace: … (in
 When the names do not match, the bot cannot know that a torrent is a newer copy of another. For those cases the screen of any torrent has the 🔁 **Replace another** button: it suggests the torrents with a similar title so you can pick the old one (if it is none of them, or there are none, you type part of its name), and then you confirm. The old torrent is deleted **with its data** (right away, or scheduled if there is a minimum seeding time it has not reached) and the new one keeps the name it has (unless the old one was exactly what held the name it should have: then it takes it, and the confirmation says so). You can also mark it while the new one is still downloading: the replacement waits for it to finish. It works with every manager, including the ones that cannot rename; on Download Station deleting the data needs the File Station permission, like any other deletion with data. A torrent sharing data with the new one is never replaced.
 <!-- /dockerhub:skip -->
 
+<!-- dockerhub:skip -->
+## Choosing the folder
+
+When adding or moving torrents, and when setting the automatic folder or the one for new series, you browse a table, as in the 🗂️ files of a torrent:
+
+- It starts with your favorites (⭐) and the folders the torrent manager uses the most (📂), with how many torrents there are in each one, counting its subfolders. When there is only one, it opens straight away. Favorites are chosen in `/settings`.
+- Tapping a folder opens it, `📁 ..` goes to the one above and **✅ Choose this folder** picks the one that is open.
+- **➕ New folder** asks for a name, for a folder inside the one that is open. It is not created until you choose it and something is saved in it, and the torrent manager is who creates it (Download Station needs the File Station permission: without it, the button is not shown).
+- **📝 Type a path** is for any other one.
+
+The bot does not see your disks: it only knows the folders the torrent manager uses, your favorites and the automatic one. The ones above those with no torrent of their own can be walked through, but not chosen nor given a new folder, because with the manager in Docker they may not be mounted, and what was moved there would be lost. If you know they are, type the path. The folder a torrent is already in cannot be chosen either.
+<!-- /dockerhub:skip -->
+
 ## Series folder
 
 <!-- dockerhub:skip -->
@@ -216,7 +229,7 @@ When an episode or a season pack arrives, the bot looks among the torrents in th
 Two names are the same series when their titles match ignoring case, accents and punctuation (`Chicago.Fire.S14E04`, `14x03 - Chicago Fire.mkv` and `chicago fire s14e02` are the same series), and when both carry a year it has to be the same one. It never matches partially: `Chicago Fire` and `Chicago Med` are different series, and a movie such as *El Camino: A Breaking Bad Movie* is not an episode of anything, so no folder is looked for.
 <!-- /dockerhub:skip -->
 
-- **When picking the folder** (adding or moving a torrent), the series folder comes first, marked with ✨, however many favorites you have.
+- **When choosing the folder** (adding or moving a torrent), the series folder is a blue button marked with ✨, above all the others, that picks it in one tap.
 - **With automatic download**, the torrent added message ends with a 💡 that offers the folder, with buttons to move it or dismiss it. Moving it edits that same message so it shows the new folder.
 - **With "Episodes to their series folder"** (under automatic download, off by default), the bot looks in the manager for other episodes of the same series and, when there is no doubt, the torrent is added straight into the series folder instead of the automatic one, and the message carries an ↩️ Undo button. It only happens when there is a single folder named after the series; in doubt (two possible folders, or a shared one such as `/media/series`) it is offered instead of decided for you. It can also apply to torrents added outside the bot, which are then really moved, since they are already in the manager.
 - **With "Folder for new series"** (right under it, unset by default), a series with no episode in the manager goes to a folder named after it inside the one you pick: with `/ssd/SERIES`, the first episode of *The Bear* goes to `/ssd/SERIES/The Bear` (or `Doctor Who (2005)` when it carries a year), and the next ones find it there.

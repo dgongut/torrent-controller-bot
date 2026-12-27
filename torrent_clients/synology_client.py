@@ -448,6 +448,7 @@ class SynologyClient(TorrentClient):
 		self._login()
 		if BT_FILE_API not in self._api_info:
 			self.file_priority_levels = ()  # DSM 6 cannot choose the files of a task
+		self.supports_new_folders = self._can_create_folders()
 		self._load_moves()
 
 	# -- Transport ---------------------------------------------------------
@@ -764,6 +765,20 @@ class SynologyClient(TorrentClient):
 			return {str(t.get("id")) for t in self._list_tasks(additional=None)}
 		except TorrentClientError:
 			return set()
+
+	def _can_create_folders(self):
+		"""Whether _ensure_destination has a chance: the NAS tells its APIs to
+		anyone, so the permission of the user is only known by using one. Not
+		being able to ask now is no reason to say no"""
+		if FOLDER_API not in self._api_info or SHARE_API not in self._api_info:
+			return False
+		try:
+			self._request(SHARE_API, "list_share", version=2, params={"limit": 1})  # Just logged in: no point in doing it again
+		except SessionExpired as e:
+			return e.code != NO_PERMISSION
+		except TorrentClientError:
+			pass
+		return True
 
 	def _ensure_destination(self, destination):
 		"""Download Station refuses a destination that does not exist yet, so it

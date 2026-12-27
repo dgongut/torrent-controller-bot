@@ -215,6 +215,19 @@ Mientras espera, la ficha de los dos torrents lo dice (`🔁 Sustituirá a: … 
 Cuando los nombres no coinciden el bot no puede saber que un torrent es la versión nueva de otro. Para esos casos, la ficha de cualquier torrent tiene el botón 🔁 **Sustituir a otro**: te propone los torrents con un título parecido para que elijas el antiguo (y si no es ninguno, o no hay parecidos, escribes parte de su nombre) y confirmas. El torrent antiguo se borra **con sus datos** (en el momento, o programado si hay un mínimo compartiendo que no ha cumplido) y el nuevo se queda con el nombre que tiene (salvo que el antiguo fuera justo el que ocupaba el nombre que le tocaba: entonces lo toma, y la confirmación te lo dice). También puedes marcarlo mientras el nuevo aún se está descargando: la sustitución espera a que termine. Funciona en todos los gestores, también en los que no pueden renombrar; en Download Station borrar los datos necesita el permiso de File Station, como cualquier otro borrado con datos. Nunca se sustituye un torrent que comparte datos con el nuevo.
 <!-- /dockerhub:skip -->
 
+<!-- dockerhub:skip -->
+## Elegir la carpeta
+
+Al añadir o mover torrents, y al elegir en los ajustes la carpeta automática o la de series nuevas, se busca en una tabla, como en los 🗂️ archivos de un torrent:
+
+- Se empieza por tus favoritas (⭐) y las que más usa el gestor de torrents (📂), con cuántos torrents hay en cada una, contando sus subcarpetas. Si solo hay una, se abre directamente. Las favoritas se eligen en `/settings`.
+- Tocar una carpeta entra en ella, `📁 ..` va a la de encima y **✅ Elegir esta carpeta** elige la que tienes abierta.
+- **➕ Nueva carpeta** te pide un nombre, para una carpeta dentro de la que tienes abierta. No se crea hasta que la eliges y se guarda algo en ella, y la crea el gestor de torrents (en Download Station hace falta el permiso de File Station: sin él, el botón no sale).
+- **📝 Escribir ruta** sirve para cualquier otra.
+
+El bot no ve tus discos: solo conoce las carpetas que usa el gestor de torrents, tus favoritas y la automática. Las que están por encima de esas y no tienen ningún torrent propio se pueden recorrer, pero no elegir ni crear otra dentro, porque con el gestor en Docker puede que no estén montadas y lo que se moviera ahí se perdería. Si sabes que lo están, escribe la ruta. Tampoco se elige la carpeta en la que el torrent ya está.
+<!-- /dockerhub:skip -->
+
 ## Carpeta de la serie
 
 <!-- dockerhub:skip -->
@@ -227,7 +240,7 @@ Cuando llega un episodio o un pack de temporada, el bot busca entre los torrents
 Para decidir que son la misma serie compara el título sin tener en cuenta mayúsculas, tildes ni puntuación (`Chicago.Fire.S14E04`, `14x03 - Chicago Fire.mkv` y `chicago fire s14e02` son la misma serie), y si los dos nombres llevan año, tiene que coincidir. Nunca hace coincidencias parciales: `Chicago Fire` y `Chicago Med` son series distintas, y una película como *El Camino: una película de Breaking Bad* no es un episodio de nada, así que no se le busca carpeta.
 <!-- /dockerhub:skip -->
 
-- **Al elegir la carpeta** (al añadir o al mover un torrent), la carpeta de la serie aparece la primera, marcada con ✨, aunque tengas muchas favoritas.
+- **Al elegir la carpeta** (al añadir o al mover un torrent), la carpeta de la serie es un botón azul (✨) encima de las demás, que la elige de un toque.
 - **Con la descarga automática**, el mensaje de torrent añadido termina con un 💡 que propone la carpeta y los botones para moverlo o descartarlo. Al moverlo, el bot edita ese mismo mensaje para que muestre la carpeta nueva.
 - **Con «Episodios a la carpeta de su serie»** (dentro de la descarga automática, desactivado por defecto), el bot busca en el gestor otros episodios de la misma serie y, si no hay ninguna duda, el torrent se añade directamente en la carpeta de la serie en vez de en la automática, y el mensaje lleva un botón ↩️ Deshacer. Solo ocurre cuando hay una única carpeta con el nombre de la serie; si hay dudas (dos carpetas posibles, o una carpeta común como `/media/series`), te la propone en lugar de decidir por ti. Opcionalmente se aplica también a los torrents añadidos fuera del bot, que en ese caso sí se mueven, porque ya están en el gestor.
 - **Con «Carpeta de series nuevas»** (debajo de la anterior, sin fijar por defecto), una serie de la que no hay ningún episodio en el gestor va a una carpeta con su nombre dentro de la que elijas: con `/ssd/SERIES`, el primer episodio de *The Bear* va a `/ssd/SERIES/The Bear` (o `Doctor Who (2005)` si lleva año), y los siguientes ya la encuentran ahí.

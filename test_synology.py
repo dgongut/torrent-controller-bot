@@ -929,6 +929,13 @@ check("by File Station, under its shared folder",
 e = raised(client.add_torrent, magnet=magnet, download_dir="nosuchshare/x")
 check("a shared folder that does not exist cannot be created",
 	str(e), "Error adding torrent: Synology error on SYNO.DownloadStation2.Task.create: Destination does not exist")
+check("the bot offers new folders where File Station can make them", (client.supports_new_folders, connect(nas(missing=[FOLDER])).supports_new_folders), (True, False))
+dsm = nas()
+dsm.denied = {LIST}
+check("not to a user File Station refuses, without logging in again for it", (connect(dsm).supports_new_folders, dsm.logins), (False, 1))
+dsm = nas()
+dsm.drop[(LIST, "list_share")] = {1}
+check("one that did not answer is not taken for a refusal", connect(dsm).supports_new_folders, True)
 
 
 # ---------------------------------------------------------------------------

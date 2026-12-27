@@ -123,7 +123,7 @@ class FakeClient:
 	crawler keeps finding the same screens no matter what order it presses"""
 
 	supports_alt_speed = True
-	supports_rename = True
+	supports_rename = supports_new_folders = True
 	supports_verify = True
 	supports_categories = True
 	supports_ratio_limit = True
@@ -274,7 +274,8 @@ def unbalanced_tags(text):
 # green confirms or marks what is on, blue is what the bot suggests, with the wand
 # or the stars, and the rest have none
 DELETE_KEYS = ("BUTTON_DELETE", "BUTTON_DELETE_KEEP_DATA", "BUTTON_DELETE_WITH_DATA", "BUTTON_MASS_DELETE", "BUTTON_TRACKER_LIMITS_DELETE")
-CONFIRM_KEYS = ("BUTTON_CONFIRM", "BUTTON_REPLACE_CONFIRM")
+CONFIRM_KEYS = ("BUTTON_CONFIRM", "BUTTON_REPLACE_CONFIRM", "BUTTON_DIR_CHOOSE")
+CHECKED_KEYS = ("STATUS_COMPLETED", "BUTTON_DIR_CHOOSE")  # The only ones that say ✅, which the green says by itself
 WRONG_STYLES = set()  # (command, text, style) of every button painted in a color that is not its own
 STYLED_COMMANDS = {"danger": set(), "success": set(), "primary": set(), None: set()}  # The commands of the buttons seen in each color
 
@@ -291,7 +292,7 @@ def record_styles(markup):
 		STYLED_COMMANDS[style].add(command)
 		if (style == "primary") != button.text.startswith(("🪄", "✨")) or (style == "danger") != (button.text in deletes or command == "favDirDel") \
 				or (button.text in confirms and style != "success") or (button.text in exits and style is not None) \
-				or "✅" in button.text.replace(f"✅ {bot_module.get_text('STATUS_COMPLETED')}", ""):
+				or ("✅" in button.text and not any(bot_module.get_text(key).removeprefix("✅ ") in button.text for key in CHECKED_KEYS)):
 			WRONG_STYLES.add((command, button.text, style))
 
 
@@ -370,7 +371,9 @@ def normalize(call):
 	only differ in their context id are the same screen for crawling purposes"""
 	parts = []
 	for part in call.split("|"):
-		if re.fullmatch(r"[0-9a-f]{6}|[0-9a-f]{8}", part):
+		if parts and parts[0] == "dirOpen" and re.fullmatch(r"[0-9a-f]{8}", part):
+			parts.append(part)  # The folder it opens: each one can be a different screen
+		elif re.fullmatch(r"[0-9a-f]{6}|[0-9a-f]{8}", part):
 			parts.append("<ctx>")
 		elif re.fullmatch(r"t[0-9a-f]{6}", part):
 			parts.append("t<ctx>")
@@ -439,7 +442,7 @@ for label, profile in PROFILES.items():
 
 	# Sanity: the crawl really went through the screens this bug lived in
 	for command in ("list", "info", "delete", "confirmDelete", "rename", "renameAuto", "renameManual",
-					"move", "moveToDir", "files", "file", "fileAuto", "mass", "confirmMass",
+					"move", "dirOpen", "dirNew", "dirOk", "files", "file", "fileAuto", "mass", "confirmMass",
 					"settings", "toggleSetting", "favDirsMenu", "tplMenu", "trackers", "goto",
 					"categories", "catMenu", "catSet", "folder", "folderManual", "filesAll", "filesAllOk",
 					"ratioMenu", "ratioSet", "globalRatioSet", "reannounce", "massSpeedAsk", "tlAdd", "tlRule", "tlRatio", "tlDel", "tlDelOk",
@@ -1139,7 +1142,7 @@ check("without categories the dashboard has no category filter",
 EDITS.clear()
 bot_module.start_add_flow(CHAT_ID, "No.Cat.2024", magnet="magnet:?xt=urn:btih:deadbee4")
 check("without categories adding asks for the directory",
-	any(c.startswith("addTo|") for c in buttons_of(EDITS[-1] if EDITS else None)), True)
+	any(c.startswith("dirOpen|") for c in buttons_of(EDITS[-1] if EDITS else None)), True)
 FakeClient.supports_categories = True
 
 # ---------------------------------------------------------------------------
@@ -1848,7 +1851,7 @@ EDITS.clear()
 TOLD.clear()
 for _ in range(2):
 	bot_module.handle_callback(callback(CANCEL_CALL))
-check("a second tap on cancel leaves the screen that came back", (len(EDITS), bot_module.build_call("addNewDir", folder_question) in callbacks_of(EDITS[-1][1])), (1, True))
+check("a second tap on cancel leaves the screen that came back", (len(EDITS), any(c.startswith(bot_module.build_call("addNewDir", folder_question)) for c in callbacks_of(EDITS[-1][1]))), (1, True))
 check("and tells it once", TOLD, [get_text("INPUT_CANCELLED"), None])
 bot_module.bot.answer_callback_query = _answer_before
 
@@ -2146,7 +2149,8 @@ bot_module.client.get_torrents = _real_get_torrents
 move_screen = press(bot_module.build_call("mass", "move", config.FILTER_ALL))
 bot_module.client.get_torrents = lambda status=None, query=None: [fake_torrent(t) for t in TORRENT_IDS[:2]] + [newcomer]
 CALLS.clear()
-press(next(c for c in callbacks_of(move_screen[1]) if c.startswith("massMoveDir|")))
+opened = press([c for c in callbacks_of(move_screen[1]) if c.startswith("dirOpen|")][1])  # They are all in the first one
+press(next(c for c in callbacks_of(opened[1]) if c.startswith("dirOk|")))
 real_sleep(0.3)  # The move goes out on a worker thread
 check("moving all moves only the torrents counted", [c[1] for c in CALLS if c[0] == "move_torrents"], [TORRENT_IDS[:2]])
 bot_module.client.get_torrents = _real_get_torrents
@@ -2683,7 +2687,7 @@ def add_folder_screen_after(leave):
 	EDITS.clear()
 	leave()
 	calls = [data for text, markup in EDITS for data in buttons_of((text, markup))]
-	return bot_module.build_call("addNewDir", pending_id) in calls
+	return any(call.startswith(bot_module.build_call("addNewDir", pending_id)) for call in calls)
 
 
 check("typing cancel on the folder of a new torrent shows the folders again",

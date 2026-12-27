@@ -676,6 +676,10 @@ pending_inputs = {}
 # -> {"ts": float, ...}. The id starts with a letter of its own kind
 action_contexts = {}
 
+# Folder pickers open in a chat: short id -> {"title", "choose", "pages"..., "ts"}
+# (see open_dir_picker)
+dir_pickers = {}
+
 # Folders and categories behind the short ids of their buttons. The id is a
 # hash of the name, so it is the same in every run: buttons outlive restarts
 _dir_by_id = {}
@@ -2917,46 +2921,271 @@ def send_tracker_rule_screen(chat_id, thread_id, tracker, back_filter, done, mes
 # DIRECTORIES
 # ---------------------------------------------------------------------------
 
-def get_known_dirs():
+def get_known_dirs(in_use=None):
 	"""Known directories: favorite dirs first, then the ones in use by the
-	client (most used first) and the auto download dir"""
-	dirs = []
-	for favorite in bot_settings.get("favorite_dirs") or []:
-		favorite = (favorite or "").strip().rstrip("/")
-		if favorite and favorite not in dirs:
-			dirs.append(favorite)
+	client (most used first) and the auto download dir. One written in two
+	ways (Download Station tells its folders without the leading slash, and a
+	favorite can be typed with it) is only there once, as the client tells it.
+	in_use are the ones of the client, when they are already known"""
+	if in_use is None:
+		try:
+			in_use = client.get_download_dirs()
+		except TorrentClientError as e:
+			warning(f"Cannot get download dirs: {e}")
+			in_use = []
+	as_told = {}
+	for directory in in_use:
+		as_told.setdefault(_same_key(directory), directory)
+	dirs = {}
+	for directory in [*(bot_settings.get("favorite_dirs") or []), *in_use, bot_settings.get("auto_download_dir")]:
+		key = _same_key(directory)
+		directory = (as_told.get(key) or directory or "").strip().rstrip("/")
+		if directory:
+			dirs.setdefault(key, directory)
+	return list(dirs.values())
+
+
+def _dir_above(path):
+	"""The folder above one, "" when there is nothing above to go to: the root
+	of a disk is not a folder, nor is what a shared folder is in"""
+	above = _parent_dir(path)
+	return above if above.strip(_SEPARATORS) else ""
+
+
+def _dir_name(path):
+	return _dir_key(path)[len(_parent_dir(path)):].lstrip(_SEPARATORS)
+
+
+def _alphabetical(name):
+	"""What names are sorted by: an accent does not send Ánime after Zombis"""
+	bare = "".join(char for char in unicodedata.normalize("NFD", name) if not unicodedata.combining(char))
+	return bare.casefold(), name
+
+
+def _dir_and_above(path):
+	"""A folder and all the ones above it, from the inside out"""
+	path = _dir_key(path)
+	while path.strip(_SEPARATORS):
+		yield path
+		path = _dir_above(path)
+
+
+# ---------------------------------------------------------------------------
+# FOLDER PICKER
+# ---------------------------------------------------------------------------
+# A folder is picked by browsing: a table whose folders open when tapped, ".."
+# to go up, and a button that picks the one that is open. The bot does not see
+# the disks, so what there is to browse are the known folders (get_known_dirs)
+# and the ones above them. The ones above that nobody uses can be walked
+# through but not picked: with the manager in Docker they may not be mounted,
+# and what is moved there would be lost with the container.
+#
+# The buttons carry the folder they open or pick, never its place in the list:
+# the second tap of a double one never opens or picks another
+
+DIR_START = "-"  # In a button, the list the picker starts from instead of a folder
+
+
+def open_dir_picker(title, choose, write, leave, intro="", extra=None, suggested=(), hint="", torrent_ids=(), pending_id=None):
+	"""A new picker, as its id. choose is the callback prefix that takes the
+	id of the folder picked, and write the one of the button to type a path,
+	which takes where to come back to (see dir_picker_return). leave is the
+	last row of every screen.
+	Only in the screen it starts with: intro is what is said under the title,
+	extra a button for not picking any, and suggested the folders the bot
+	offers by itself, picked in one tap, with hint saying why.
+	torrent_ids are the torrents being moved, whose folder is not picked
+	again, and pending_id the torrent waiting to be added"""
+	with _contexts_lock:
+		now = time.time()
+		# The question of a torrent still waiting for its folder can be answered any time
+		for key in [k for k, v in dir_pickers.items() if now - v["ts"] > SEARCH_CONTEXT_TTL and v["pending_id"] not in pending_torrents]:
+			del dir_pickers[key]
+		picker_id = uuid.uuid4().hex[:6]
+		dir_pickers[picker_id] = {
+			"title": title, "choose": choose, "write": write, "leave": leave, "intro": intro, "extra": extra, "suggested": list(suggested),
+			"hint": hint, "torrent_ids": {str(torrent_id) for torrent_id in torrent_ids}, "pending_id": pending_id,
+			"pages": {},  # The page each folder was left on
+			"new": [],  # The folders named in it, that nobody uses yet
+			"known": [],  # The last ones the manager told, for when it does not answer
+			"used_in": None,  # The message its folder was picked in, once it is
+			"ts": now}
+		return picker_id
+
+
+def get_dir_picker(picker_id):
+	with _contexts_lock:
+		picker = dir_pickers.get(picker_id)
+		if picker:
+			picker["ts"] = time.time()
+		return picker
+
+
+def claim_dir_picker(picker, message_id):
+	"""Whether this is the tap that picks: only the first one of a picker is,
+	so a double tap never moves or adds twice"""
+	with _contexts_lock:
+		if picker["used_in"]:
+			return False
+		picker["used_in"] = message_id
+		return True
+
+
+def open_picker_of(question):
+	"""(picker id, folder) a question was asked from, None when it was not
+	asked from a picker, or nothing can be picked in it any more"""
+	picker_id, folder_ref = (question or {}).get("picker") or (None, None)
+	picker = get_dir_picker(picker_id)
+	return (picker_id, folder_ref) if picker and not picker["used_in"] else None
+
+
+def dir_picker_return(args):
+	"""What a question asked from a picker keeps to go back to it, to the same
+	folder. Nothing for a button from before there were pickers"""
+	return {"picker": tuple(args[:2])} if len(args) > 1 else {}
+
+
+def torrents_by_dir(torrents):
+	"""How many torrents there are in each folder, counting the ones inside it"""
+	counts = Counter()
+	for directory, count in Counter(torrent.download_dir for torrent in torrents if torrent.download_dir).items():
+		for folder in _dir_and_above(directory):
+			counts[_same_key(folder)] += count
+	return counts
+
+
+def build_dir_picker(picker_id, picker, folder=None):
+	"""The screen of a picker with that folder open, or the one it starts with"""
 	try:
-		in_use = client.get_download_dirs()
+		torrents = client.get_torrents()
+		known = picker["known"] = get_known_dirs(client.get_download_dirs())
 	except TorrentClientError as e:
-		warning(f"Cannot get download dirs: {e}")
-		in_use = []
-	extras = list(in_use) + [bot_settings.get("auto_download_dir")]
-	for extra in extras:
-		extra = (extra or "").strip().rstrip("/")
-		if extra and extra not in dirs:
-			dirs.append(extra)
-	return dirs
+		if picker["torrent_ids"]:
+			raise
+		# A folder can be picked all the same, among the ones it had shown: an add waits for the manager
+		warning(f"Cannot get the folders in use: {e}")
+		torrents, known = None, picker["known"] or get_known_dirs(in_use=[])
+	counts = torrents_by_dir(torrents) if torrents is not None else None
+	if folder is None and len(known) == 1:
+		folder = known[0]  # A list of one folder would only be a step more
+	at_start = folder is None or (len(known) == 1 and same_dir(folder, known[0]))
+	key = _same_key(folder) if folder else ""
+	tree = {}
+	for directory in known + picker["new"]:
+		tree.setdefault(_same_key(directory), directory)
+	usable = set(tree) | {_same_key(directory) for directory in picker["suggested"]}
+	for directory in known + picker["new"]:
+		for above in _dir_and_above(directory):
+			tree.setdefault(_same_key(above), above)
 
+	def ref(directory):
+		return get_dir_id(directory) if directory else DIR_START
 
-def build_dir_markup(dir_call, write_call, cancel_call, page_parts=None, page=0, suggested=()):
-	"""Keyboard with one button per known dir (paginated) + write path + cancel.
-	dir_call receives the dir_id and must return the callback_data.
-	page_parts is the callback prefix that receives the page as last arg.
-	suggested are the folders of the series (see series_dirs): they go first,
-	so they are on the first page whatever the number of favorites"""
 	markup = InlineKeyboardMarkup(row_width=1)
-	dirs = list(suggested) + [d for d in get_known_dirs() if d not in suggested]
-	pages = max(1, math.ceil(len(dirs) / MAX_DIR_BUTTONS))
-	page = max(0, min(int(page), pages - 1))
-	start = page * MAX_DIR_BUTTONS
-	for directory in dirs[start:start + MAX_DIR_BUTTONS]:
-		icon, style = ("✨", STYLE_SUGGESTED) if directory in suggested else ("📂", None)
-		markup.add(InlineKeyboardButton(f"{icon} {truncate_dir(directory)}", callback_data=dir_call(get_dir_id(directory)), style=style))
-	if pages > 1 and page_parts:
-		markup.row(*pagination_row(page, pages, *page_parts))
-	markup.add(InlineKeyboardButton(get_text("BUTTON_WRITE_DIR"), callback_data=write_call))
-	markup.row(*leave_row(cancel_call))
-	return markup
+	paragraphs = [picker["title"]]
+
+	def button_in_text(button):
+		markup.add(button)
+		return rich_text.button_row(button.text, button.callback_data, button.style)
+
+	if at_start:
+		if picker["intro"]:
+			paragraphs.append(picker["intro"])
+		if picker["extra"]:
+			paragraphs.append(button_in_text(picker["extra"]))
+		suggested = [directory for directory in picker["suggested"] if not folder or not same_dir(directory, folder)]
+		if suggested:
+			paragraphs.append("\n".join([picker["hint"], *(button_in_text(
+				InlineKeyboardButton(f"✨ {truncate_dir(directory)}", callback_data=build_call("dirOk", picker_id, ref(directory)), style=STYLE_SUGGESTED)) for directory in suggested)]))
+
+	moving = [torrent for torrent in torrents or [] if str(torrent.id) in picker["torrent_ids"]]
+	is_here = bool(key and moving) and all(_same_key(torrent.download_dir) == key for torrent in moving)
+	if folder:
+		entries = sorted((path for path in tree.values() if key == _same_key(_dir_above(path))), key=lambda path: _alphabetical(_dir_name(path)))
+		lines = [get_text("DIR_CURRENT", html.escape(folder))]
+		if is_here:
+			lines.append(get_text("DIR_ALREADY_HERE" if len(moving) == 1 else "DIR_ALL_ALREADY_HERE"))
+		elif key not in usable:
+			lines.append(get_text("DIR_NOT_USED"))
+		if any(same_dir(folder, new) for new in picker["new"]) and not any(same_dir(folder, directory) for directory in known):
+			lines.append(get_text("DIR_IS_NEW"))
+		elif not entries:
+			lines.append(get_text("DIR_NO_SUBFOLDERS"))
+		paragraphs.append("\n".join(lines))
+	else:
+		entries = known
+		paragraphs.append(get_text("DIR_ENTER" if known else "DIR_NONE_KNOWN"))
+
+	rows = []
+	if not at_start:
+		# The first one on every page, as in the files of a torrent
+		above = _dir_above(folder)
+		name = _dir_name(above) if above else get_text("DIR_ALL")
+		up_call = build_call("dirOpen", picker_id, ref(tree.get(_same_key(above))))
+		rows.append([f"📁 {rich_text.button(parent_name(spaced_name(name)), up_call)}", ""])
+		markup.add(InlineKeyboardButton(f"📁 {parent_name(name)}", callback_data=up_call))
+	favorites = {_same_key(directory) for directory in bot_settings.get("favorite_dirs") or []}
+	pages = max(1, math.ceil(len(entries) / MAX_DIR_BUTTONS))
+	page = max(0, min(picker["pages"].get(key, 0), pages - 1))
+	for directory in entries[page * MAX_DIR_BUTTONS:(page + 1) * MAX_DIR_BUTTONS]:
+		figure = "-" if counts is None else mover_count(counts[_same_key(directory)])
+		if folder:
+			icon, name, shown = "📁", truncate(_dir_name(directory)), spaced_name(_dir_name(directory))
+		else:
+			icon, name = "⭐" if _same_key(directory) in favorites else "📂", truncate_dir(directory)
+			shown = name
+		opened_by_name(markup, rows, icon, shown, figure, build_call("dirOpen", picker_id, ref(directory)), label=f"{icon} {name} ({figure})")
+	if pages > 1:
+		markup.row(*pagination_row(page, pages, "dirOpen", picker_id, ref(folder)))
+
+	if folder and key in usable and not is_here:
+		markup.add(InlineKeyboardButton(get_text("BUTTON_DIR_CHOOSE"), callback_data=build_call("dirOk", picker_id, ref(folder)), style=STYLE_ON))
+	write = InlineKeyboardButton(get_text("BUTTON_WRITE_DIR"), callback_data=build_call(*picker["write"], picker_id, ref(folder)))
+	if folder and key in usable and client.supports_new_folders:
+		markup.row(InlineKeyboardButton(get_text("BUTTON_NEW_DIR"), callback_data=build_call("dirNew", picker_id, ref(folder))), write)
+	else:
+		markup.row(write)
+	markup.row(*picker["leave"])
+	return "\n".join(part for part in ("\n\n".join(paragraphs), rich_text.table(rows, figures=True)) if part), markup
+
+
+def show_dir_picker(chat_id, message_id, picker_id, folder_ref=DIR_START, thread_id=None):
+	picker = get_dir_picker(picker_id)
+	if picker is None:
+		show_screen(chat_id, message_id, get_text("DIR_PICKER_EXPIRED"), back_close_markup(), thread_id=thread_id)
+		return
+	try:
+		text, markup = build_dir_picker(picker_id, picker, get_dir_by_id(folder_ref) if folder_ref != DIR_START else None)
+	except TorrentClientError as e:
+		text, markup = client_error_text(e), InlineKeyboardMarkup(keyboard=[picker["leave"]])
+	if picker["used_in"]:
+		return  # Its folder was picked while the manager answered: what came of it is not painted over
+	show_screen(chat_id, message_id, text, markup, thread_id=thread_id)
+
+
+def ask_new_dir(chat_id, user_id, picker_id, picker, folder, thread_id=None, message_id=None, problem=""):
+	"""Asks for the name of a new folder inside the open one"""
+	question = get_text("NEW_DIR_ASK", html.escape(folder))
+	ask_for_input(chat_id, user_id, "newDir", f"{question}\n\n{problem}" if problem else question, thread_id=thread_id, message_id=message_id,
+				picker=(picker_id, get_dir_id(folder)), folder=folder, pending_id=picker["pending_id"])
+
+
+def name_new_dir(chat_id, user_id, pending, name, thread_id=None, message_id=None):
+	"""The answer to ask_new_dir: the new folder opens, to be picked. Nothing
+	creates it until then, when the manager does on putting something in it"""
+	picker_id, folder = pending["picker"][0], pending["folder"]
+	picker = get_dir_picker(picker_id)
+	if picker is None:
+		show_dir_picker(chat_id, message_id, picker_id, thread_id=thread_id)
+		return
+	if name in (".", "..") or any(character in name for character in _SEPARATORS + "\n"):
+		ask_new_dir(chat_id, user_id, picker_id, picker, folder, thread_id=thread_id, message_id=message_id, problem=get_text("NEW_DIR_INVALID"))
+		return
+	new = new_series_folder_in(folder, name)
+	# Another name takes the place of the one before, unless it is inside it
+	inside = {_same_key(above) for above in _dir_and_above(new)}
+	picker["new"] = [directory for directory in picker["new"] if _same_key(directory) in inside] + [new]
+	show_dir_picker(chat_id, message_id, picker_id, get_dir_id(new), thread_id=thread_id)
 
 
 # ---------------------------------------------------------------------------
@@ -3139,11 +3368,15 @@ def _dir_key(path):
 	return path.rstrip("/\\") or path[:1]
 
 
-def same_dir(a, b):
-	"""Whether two folders are the same one. Download Station tells its
+def _same_key(path):
+	"""What two folders are the same one by. Download Station tells its
 	folders without the leading slash (DESCARGAS/SERIES) and takes them
 	either way, so a folder typed as /DESCARGAS/SERIES is that one too"""
-	return _dir_key(a).lstrip("/") == _dir_key(b).lstrip("/")
+	return _dir_key(path).lstrip("/")
+
+
+def same_dir(a, b):
+	return _same_key(a) == _same_key(b)
 
 
 def with_and_without_slash(dirs):
@@ -5043,23 +5276,17 @@ def pending_series_name(pending):
 	return series_name(torrent_data_name(data) or pending.get("name") or "", torrent_data_files(data))
 
 
-def ask_download_dir(chat_id, pending_id, name, thread_id=None, message_id=None, dir_page=0):
+def ask_download_dir(chat_id, pending_id, name, thread_id=None, message_id=None):
 	pending = get_pending_torrent(pending_id) or {}
 	series_name = pending_series_name(pending) or name
 	suggested = series_dirs(series_name)
-	markup = build_dir_markup(
-		dir_call=lambda dir_id: build_call("addTo", pending_id, dir_id),
-		write_call=build_call("addNewDir", pending_id),
-		cancel_call=build_call("cancelAdd", pending_id),
-		page_parts=("addDirPage", pending_id),
-		page=dir_page,
-		suggested=suggested,
-	)
-	text = get_text("ADD_ASK_DIR", html.escape(name))
-	hint = series_hint(series_name, suggested)
-	if hint:
-		text = f"{text}\n\n{hint}"
-	show_screen(chat_id, message_id, text, markup, thread_id=thread_id)
+	leave = leave_row(build_call("cancelAdd", pending_id))
+	if get_known_categories():
+		# The category was asked first (see start_add_flow): that is where it is come from
+		leave.insert(0, InlineKeyboardButton(get_text("BUTTON_BACK"), callback_data=build_call("addCatPage", pending_id, 0)))
+	picker_id = open_dir_picker(get_text("ADD_ASK_DIR", html.escape(name)), choose=("addTo", pending_id), write=("addNewDir", pending_id), leave=leave,
+								suggested=suggested, hint=series_hint(series_name, suggested), pending_id=pending_id)
+	show_dir_picker(chat_id, message_id, picker_id, thread_id=thread_id)
 
 
 def ask_add_category(chat_id, pending_id, name, thread_id=None, message_id=None, cat_page=0):
@@ -7399,7 +7626,7 @@ def turn_speed_limit_off(direction, settings=None):
 # MASS ACTIONS
 # ---------------------------------------------------------------------------
 
-def render_mass_confirm(chat_id, message_id, action, filter_key, dir_page=0):
+def render_mass_confirm(chat_id, message_id, action, filter_key, cat_page=0, thread_id=None):
 	try:
 		torrents = get_filtered_torrents(filter_key)
 	except ExpiredContext:
@@ -7451,14 +7678,10 @@ def render_mass_confirm(chat_id, message_id, action, filter_key, dir_page=0):
 		edit_message(chat_id, message_id, text, markup)
 		return
 	elif action == "move":
-		text = get_text("MASS_MOVE_ASK_DIR", count)
-		markup = build_dir_markup(
-			dir_call=lambda dir_id: build_call("massMoveDir", mass_ctx, dir_id),
-			write_call=build_call("massMoveNew", mass_ctx),
-			cancel_call=back_call,
-			page_parts=("mass", "move", filter_key),
-			page=dir_page,
-		)
+		show_dir_picker(chat_id, message_id, open_dir_picker(
+			get_text("MASS_MOVE_ASK_DIR", count), choose=("massMoveDir", mass_ctx), write=("massMoveNew", mass_ctx),
+			leave=leave_row(build_call("massMenu", filter_key, 0)), torrent_ids=[t.id for t in torrents]), thread_id=thread_id)
+		return
 	elif action == "cat" and client.supports_categories:
 		# What changing it does depends on each torrent: the manager moves the
 		# ones it manages to the folder of the category, and only labels the rest
@@ -7470,11 +7693,11 @@ def render_mass_confirm(chat_id, message_id, action, filter_key, dir_page=0):
 			cat_call=lambda cat_id: build_call("massCat", mass_ctx, cat_id),
 			cancel_call=back_call,
 			page_parts=("mass", "cat", filter_key),
-			page=dir_page,
+			page=cat_page,
 		)
 	else:
 		return
-	if action not in ("move", "cat"):
+	if action != "cat":
 		markup.row(*back_close_row(back_call))
 	edit_message(chat_id, message_id, text, markup)
 
@@ -7671,14 +7894,16 @@ def back_to_add_dir(chat_id, pending, message_id=None):
 	question took the place of the folder choice, so that choice comes back,
 	otherwise nothing would lead to the torrent any more and it would never be
 	added. False when the question was another one, or the torrent is gone"""
-	if not pending or pending.get("action") != "addDir":
-		return False
-	pending_id = pending["pending_id"]
-	pending_torrent = get_pending_torrent(pending_id)
+	pending_id = (pending or {}).get("pending_id")
+	pending_torrent = get_pending_torrent(pending_id) if pending_id else None
 	if pending_torrent is None:
 		return False
-	ask_download_dir(chat_id, pending_id, pending_torrent.get("name") or "", thread_id=pending.get("thread"),
-					message_id=message_id)
+	picker = open_picker_of(pending)
+	if picker:
+		show_dir_picker(chat_id, message_id, *picker, thread_id=pending.get("thread"))
+	else:
+		ask_download_dir(chat_id, pending_id, pending_torrent.get("name") or "", thread_id=pending.get("thread"),
+						message_id=message_id)
 	return True
 
 
@@ -7715,7 +7940,9 @@ def cancel_question(chat_id, user_id, message_id, pending, thread_id=None):
 	if pending and not pending.get("replaced"):
 		delete_message(chat_id, message_id)
 		return False
-	dispatch_callback(chat_id, message_id, user_id, (pending or {}).get("back_call") or build_call("dashboard"), thread_id=thread_id)
+	picker = open_picker_of(pending)
+	back_call = build_call("dirOpen", *picker) if picker else (pending or {}).get("back_call") or build_call("dashboard")
+	dispatch_callback(chat_id, message_id, user_id, back_call, thread_id=thread_id)
 	return True
 
 
@@ -7840,6 +8067,8 @@ def handle_pending_input(message, pending):
 	elif action == "move":
 		progress_text, success_text = move_texts(pending.get("name", ""), text)
 		deliver_move_order(chat_id, [pending["torrent_id"]], text, progress_text, success_text, message_id=message_id, thread_id=thread_id, reply_markup=back_markup)
+	elif action == "newDir":
+		name_new_dir(chat_id, message.from_user.id, pending, text, thread_id=thread_id, message_id=message_id)
 	elif action == "addDir":
 		pending_id = pending["pending_id"]
 		pending_torrent = pop_pending_torrent(pending_id)
@@ -9032,7 +9261,6 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 
 		elif command == "move":
 			torrent_id, filter_key, page = args[0], args[1], args[2]
-			dir_page = int(args[3]) if len(args) > 3 else 0
 			torrent = client.get_torrent(torrent_id)
 			if torrent is None:
 				edit_message(chat_id, message_id, get_text("TORRENT_NOT_FOUND"), back_close_markup(build_call("list", filter_key, page)))
@@ -9040,19 +9268,30 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 				nav_ctx = new_nav_context(torrent_id, filter_key, page)
 				series = torrent_series_name(torrent)
 				suggested = series_dirs(series, exclude_id=torrent.id, current_dir=torrent.download_dir)
-				markup = build_dir_markup(
-					dir_call=lambda dir_id: build_call("moveToDir", nav_ctx, dir_id),
-					write_call=build_call("moveNewDir", nav_ctx),
-					cancel_call=build_call("info", torrent_id, filter_key, page),
-					page_parts=("move", torrent_id, filter_key, page),
-					page=dir_page,
-					suggested=suggested,
-				)
-				text = get_text("MOVE_ASK_DIR", html.escape(torrent.name))
-				hint = series_hint(series, suggested)
-				if hint:
-					text = f"{text}\n\n{hint}"
-				edit_message(chat_id, message_id, text, markup)
+				# Moving one whose folder goes by category is offered in the screen of its category
+				back_call = build_call("catMenu", nav_ctx) if torrent.auto_managed else build_call("info", torrent_id, filter_key, page)
+				show_dir_picker(chat_id, message_id, open_dir_picker(
+					get_text("MOVE_ASK_DIR", html.escape(torrent.name)), choose=("moveToDir", nav_ctx), write=("moveNewDir", nav_ctx),
+					leave=leave_row(back_call), suggested=suggested, hint=series_hint(series, suggested), torrent_ids=[torrent.id]), thread_id=thread_id)
+
+		elif command in ("dirOpen", "dirNew", "dirOk"):
+			# dirOpen|picker|folder(|page), and the other two without a page
+			picker_id, folder_ref = args[0], args[1]
+			picker = get_dir_picker(picker_id)
+			if picker is not None and picker["used_in"]:
+				# A second tap: what came of the first one is on its way. In another
+				# message (two questions asked in a group at once) there is nothing to wait for
+				if picker["used_in"] != message_id:
+					edit_message(chat_id, message_id, get_text("DIR_PICKER_EXPIRED"), back_close_markup())
+			elif picker is None or command == "dirOpen":
+				if picker is not None and len(args) > 2:
+					folder = get_dir_by_id(folder_ref) if folder_ref != DIR_START else None
+					picker["pages"][_same_key(folder)] = int(args[2])
+				show_dir_picker(chat_id, message_id, picker_id, folder_ref, thread_id=thread_id)
+			elif command == "dirNew":
+				ask_new_dir(chat_id, user_id, picker_id, picker, get_dir_by_id(folder_ref), thread_id=thread_id, message_id=message_id)
+			elif claim_dir_picker(picker, message_id):
+				dispatch_callback(chat_id, message_id, user_id, build_call(*picker["choose"], folder_ref), thread_id=thread_id)
 
 		elif command in ("moveToDir", "moveNewDir"):
 			ctx = get_nav_context(args[0])
@@ -9074,7 +9313,8 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 				name = torrent.name if torrent else ""
 				prompt = ask_dir_text(get_text("TORRENT_NAME", html.escape(name)) if name else "",
 									current_dirs_text([torrent.download_dir]) if torrent else "")
-				ask_for_input(chat_id, user_id, "move", prompt, thread_id=thread_id, message_id=message_id, torrent_id=torrent_id, name=name, back_call=back_call)
+				ask_for_input(chat_id, user_id, "move", prompt, thread_id=thread_id, message_id=message_id, torrent_id=torrent_id, name=name, back_call=back_call,
+							**dir_picker_return(args[1:]))
 
 		elif command in ("serMove", "serUndo"):
 			place_series_from_message(chat_id, message_id, message_html, args[0], args[1], kept=only_buttons(message_markup, ADD_REPLACE_COMMANDS))
@@ -9237,7 +9477,7 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 				name = pending_torrent.get("name")
 				prompt = ask_dir_text(get_text("TORRENT_NAME", html.escape(name)) if name else "")
 				ask_for_input(chat_id, user_id, "addDir", prompt, thread_id=thread_id, message_id=message_id, pending_id=pending_id,
-							back_call=build_call("dashboard"))
+							back_call=build_call("dashboard"), **dir_picker_return(args[1:]))
 
 		elif command == "addQCancel":
 			item = queued_adds.cancel(args[0])
@@ -9264,17 +9504,16 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 				show_dashboard(chat_id, thread_id=thread_id, message_id=message_id)
 
 		elif command == "addDirPage":
-			pending_id, dir_page = args[0], int(args[1])
+			pending_id = args[0]
 			pending = get_pending_torrent(pending_id)
 			if pending is None:
 				edit_message(chat_id, message_id, get_text("ADD_EXPIRED"))
 			else:
-				ask_download_dir(chat_id, pending_id, pending["name"], thread_id=thread_id, message_id=message_id, dir_page=dir_page)
+				ask_download_dir(chat_id, pending_id, pending["name"], thread_id=thread_id, message_id=message_id)
 
 		elif command == "mass":
 			action, filter_key = args[0], args[1]
-			dir_page = int(args[2]) if len(args) > 2 else 0
-			render_mass_confirm(chat_id, message_id, action, filter_key, dir_page=dir_page)
+			render_mass_confirm(chat_id, message_id, action, filter_key, cat_page=int(args[2]) if len(args) > 2 else 0, thread_id=thread_id)
 
 		elif command == "confirmMass":
 			action, mass_ctx, extra = args[0], args[1], args[2]
@@ -9337,7 +9576,7 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 			except TorrentClientError:
 				prompt = ask_dir_text()
 			ask_for_input(chat_id, user_id, "massMove", prompt, thread_id=thread_id, message_id=message_id, mass_ctx=mass_ctx,
-						back_call=build_call("list", ctx["filter_key"], 0))
+						back_call=build_call("list", ctx["filter_key"], 0), **dir_picker_return(args[1:]))
 
 		elif command == "settings":
 			render_settings(chat_id, message_id, args[0] if args else "main")
@@ -9487,17 +9726,10 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 			render_settings(chat_id, message_id, SETTING_SCREENS.get(args[0], "main"))
 
 		elif command == "autoDirMenu":
-			dir_page = int(args[0]) if args else 0
-			markup = build_dir_markup(
-				dir_call=lambda dir_id: build_call("autoDirSet", dir_id),
-				write_call=build_call("autoDirNew"),
-				cancel_call=settings_call("add"),
-				page_parts=("autoDirMenu",),
-				page=dir_page,
-			)
-			markup.keyboard.insert(0, [InlineKeyboardButton(get_text("BUTTON_AUTO_DIR_DEFAULT"), callback_data=build_call("autoDirDefault"))])
-			text = f"{get_text('AUTO_DIR_ASK')}\n\n{get_text('AUTO_DIR_CURRENT', auto_dir_label())}"
-			edit_message(chat_id, message_id, text, markup)
+			show_dir_picker(chat_id, message_id, open_dir_picker(
+				get_text("AUTO_DIR_ASK"), choose=("autoDirSet",), write=("autoDirNew",), leave=leave_row(settings_call("add")),
+				intro=f"{get_text('AUTO_DIR_HELP')}\n\n{get_text('AUTO_DIR_CURRENT', auto_dir_label())}",
+				extra=InlineKeyboardButton(get_text("BUTTON_AUTO_DIR_DEFAULT"), callback_data=build_call("autoDirDefault"))), thread_id=thread_id)
 
 		elif command == "autoDirSet":
 			new_dir = get_dir_by_id(args[0])
@@ -9511,22 +9743,14 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 
 		elif command == "autoDirNew":
 			ask_for_input(chat_id, user_id, "autoDir", ask_dir_text(), thread_id=thread_id, message_id=message_id,
-						back_call=settings_call("add"))
+						back_call=settings_call("add"), **dir_picker_return(args))
 
 		elif command == "newSerMenu":
-			markup = build_dir_markup(
-				dir_call=lambda dir_id: build_call("newSerSet", dir_id),
-				write_call=build_call("newSerNew"),
-				cancel_call=settings_call("add"),
-				page_parts=("newSerMenu",),
-				page=int(args[0]) if args else 0,
-				suggested=series_parent_dirs(),
-			)
-			markup.keyboard.insert(0, [InlineKeyboardButton(get_text("BUTTON_NEW_SERIES_DIR_NONE"), callback_data=build_call("newSerNone"))])
-			text = f"{get_text('NEW_SERIES_DIR_ASK')}\n\n{get_text('NEW_SERIES_DIR_CURRENT', new_series_dir_label())}"
-			if any(button.text.startswith("✨") for row in markup.keyboard for button in row):
-				text += f"\n{get_text('NEW_SERIES_DIR_SUGGESTED')}"
-			edit_message(chat_id, message_id, text, markup)
+			show_dir_picker(chat_id, message_id, open_dir_picker(
+				get_text("NEW_SERIES_DIR_ASK"), choose=("newSerSet",), write=("newSerNew",), leave=leave_row(settings_call("add")),
+				intro=f"{get_text('NEW_SERIES_DIR_HELP')}\n\n{get_text('NEW_SERIES_DIR_CURRENT', new_series_dir_label())}",
+				extra=InlineKeyboardButton(get_text("BUTTON_NEW_SERIES_DIR_NONE"), callback_data=build_call("newSerNone")),
+				suggested=series_parent_dirs(), hint=get_text("NEW_SERIES_DIR_SUGGESTED")), thread_id=thread_id)
 
 		elif command in ("newSerSet", "newSerForce"):
 			new_dir = get_dir_by_id(args[0])
@@ -9545,7 +9769,7 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 
 		elif command == "newSerNew":
 			ask_for_input(chat_id, user_id, "newSerDir", ask_dir_text(), thread_id=thread_id, message_id=message_id,
-						back_call=settings_call("add"))
+						back_call=settings_call("add"), **dir_picker_return(args))
 
 		elif command == "autoCatMenu":
 			markup = build_category_markup(
@@ -9664,8 +9888,12 @@ def dispatch_callback(chat_id, message_id, user_id, data, thread_id=None, messag
 			if base is None:
 				edit_message(chat_id, message_id, get_text("SEARCH_EXPIRED"), back_close_markup())
 			else:
+				# The one of a picker brings it back, or a torrent waiting for its folder would be lost with it
+				picker_args = base.split("|")[1:] if base.startswith("dirOpen|") else []
+				picker = get_dir_picker(picker_args[0]) if picker_args else None
 				ask_for_input(chat_id, user_id, "gotoPage", get_text("GOTO_PAGE_ASK", pages), thread_id=thread_id,
-							message_id=message_id, back_call=f"{base}|{page}", base=base, pages=pages)
+							message_id=message_id, back_call=f"{base}|{page}", base=base, pages=pages,
+							pending_id=picker["pending_id"] if picker else None, **dir_picker_return(picker_args))
 
 		elif command == "cancelInput":
 			question = take_question(chat_id, message_id)

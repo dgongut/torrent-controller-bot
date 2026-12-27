@@ -59,7 +59,7 @@ class FakeClient:
 	reports_last_activity = True
 	skipped_files_in_size = False
 	file_priority_levels = ()
-	supports_rename = True
+	supports_rename = supports_new_folders = True
 	supports_verify = True
 	supports_categories = False
 

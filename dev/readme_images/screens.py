@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import time
+from collections import Counter
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, REPO)
@@ -77,7 +78,7 @@ class Client:
 	"""What each screen needs of a manager. Nothing is asked to change"""
 
 	supports_alt_speed = supports_rename = supports_verify = supports_ratio_limit = supports_torrent_speed_limit = True
-	supports_reannounce = reports_last_activity = True
+	supports_reannounce = reports_last_activity = supports_new_folders = True
 	supports_categories = ratio_limit_copied_on_add = skipped_files_in_size = False
 	file_priority_levels = ("skip", "low", "normal", "high")
 	torrents = []
@@ -103,7 +104,8 @@ class Client:
 		return "/ssd/DESCARGAS"
 
 	def get_download_dirs(self):
-		return ["/ssd/PELICULAS", "/ssd/SERIES", "/ssd/ISOS"]
+		used = Counter(one.download_dir for one in self.torrents)
+		return [directory for directory, _ in used.most_common()] + [self.get_default_download_dir()]
 
 	def get_categories(self):
 		return []
@@ -163,7 +165,9 @@ def screens():
 
 	# Where to download it, the episode proposed the folder of the rest, or straight in it
 	Client.torrents = [one for one in FLEET if one is not WHOLE_SERIES] + EARLIER
+	settings(favorite_dirs=["/ssd/PELICULAS"])
 	shown["ask_dir"] = painted_by(bot.ask_download_dir, 1, "p", EPISODE.name)
+	settings()
 	suggested = EPISODE.__class__(**(vars(EPISODE) | dict(download_dir="/ssd/DESCARGAS")))
 	shown["series_suggested"] = bot.added_message(suggested, automatic=True)
 	settings(auto_rename=True)

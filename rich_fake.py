@@ -193,7 +193,9 @@ def _buttons_inside(found):
 
 
 def _same(text):
-	"""A text however its tags are laid out in lines and its quotes written"""
+	"""A text however its tags are laid out in lines and its quotes written,
+	without the buttons it has between two blocks"""
+	text = re.sub(r"<tg-button-row>.*?</tg-button-row>", "", text)
 	return re.sub(r"\s+", " ", re.sub(r"\s*(</?(?:h\d|ul|ol|li|table|tr|td|th|details|summary|blockquote|pre|footer)\b[^>]*>|<hr/>)\s*", r" \1 ", html.unescape(_INSIDE.sub("", text.replace(" <copy/>", ""))))).strip()
 
 

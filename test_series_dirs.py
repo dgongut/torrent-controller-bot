@@ -328,7 +328,7 @@ class FakeClient:
 	supports_ratio_limit = False  # Not what these tests are about
 	supports_torrent_speed_limit = False
 	supports_reannounce = False
-	supports_rename = True
+	supports_rename = supports_new_folders = True
 	supports_verify = True
 	supports_categories = False
 
@@ -519,37 +519,30 @@ bot.ask_download_dir(1, pending_id, "Chicago.Fire.S14E04.1080p")
 kind, text, markup = last()
 check("the series folder is the first button", button_texts(markup)[0], "✨ /media/SERIES/Chicago Fire")
 check("only once", len(series_buttons(markup)), 1)
-check("on the first page even with 20 favorites", any("Chicago Fire" in t for t in button_texts(markup)), True)
 check("the message tells why", bot.get_text("SERIES_DIR_HINT", "Chicago Fire") in text, True)
 dir_id = bot.get_dir_id("/media/SERIES/Chicago Fire")
-check("the button adds it there", buttons(markup)[0][1], bot.build_call("addTo", pending_id, dir_id))
-check("the favorites come right after", button_texts(markup)[1], "📂 /fav/0")
-check("the folder is not repeated further on",
-	sum(1 for t in button_texts(markup) if t.endswith("Chicago Fire")), 1)
-bot.ask_download_dir(1, pending_id, "Chicago.Fire.S14E04.1080p", message_id=100, dir_page=1)
-kind, text, markup = last()
-check("page two has no ✨", series_buttons(markup), [])
-check("and does not repeat the folder", any(t.endswith("SERIES/Chicago Fire") for t in button_texts(markup)), False)
+check("the favorites come right after, whatever their number", button_texts(markup)[1], "⭐ /fav/0 (0 torrents)")
+press(buttons(markup)[0][1])
+check("the button adds it there", CLIENT.calls[-1] if CLIENT.calls[-1][0] == "add_torrent" else
+	[c for c in CLIENT.calls if c[0] == "add_torrent"][-1], ("add_torrent", "/media/SERIES/Chicago Fire", None))
+check("and it is the folder of its id", bot.get_dir_by_id(dir_id), "/media/SERIES/Chicago Fire")
 
 fresh(favorite_dirs=["/media/SERIES/Chicago Fire", "/media/PELIS"])
 chicago()
 pending_id = bot.new_pending_torrent("Chicago.Fire.S14E04.1080p", magnet="m")
 bot.ask_download_dir(1, pending_id, "Chicago.Fire.S14E04.1080p")
 kind, text, markup = last()
-check("a favorite that is the series folder gets the ✨ instead of 📂",
-	[t for t in button_texts(markup) if "Chicago Fire" in t], ["✨ /media/SERIES/Chicago Fire"])
+check("a favorite that is the series folder has its ✨, and its row to open it",
+	[t for t in button_texts(markup) if "Chicago Fire" in t], ["✨ /media/SERIES/Chicago Fire", "⭐ /media/SERIES/Chicago Fire (3 torrents)"])
 check("and goes first", button_texts(markup)[0], "✨ /media/SERIES/Chicago Fire")
 
 fresh()
 chicago()
 pending_id = bot.new_pending_torrent("Some.Other.Movie.2025.1080p", magnet="m")
-before = len(CLIENT.calls)
 bot.ask_download_dir(1, pending_id, "Some.Other.Movie.2025.1080p")
 kind, text, markup = last()
 check("a movie gets no ✨", series_buttons(markup), [])
 check("nor the hint", "✨" in text, False)
-check("and the manager is not even asked for the torrents of a movie",
-	[c for c in CLIENT.calls[before:] if c == ("get_torrents",)], [])
 
 fresh()
 chicago()
@@ -1531,6 +1524,7 @@ check("telling it is not set", bot.get_text("SETTINGS_NEW_SERIES_DIR", bot.get_t
 press(bot.build_call("newSerMenu", 0))
 kind, text, markup = last()
 check("its screen explains it", text.startswith(bot.get_text("NEW_SERIES_DIR_ASK")), True)
+check("with what it does", bot.get_text("NEW_SERIES_DIR_HELP") in text, True)
 check("with a first button to not use it", buttons(markup)[0], (bot.get_text("BUTTON_NEW_SERIES_DIR_NONE"), bot.build_call("newSerNone")))
 bot_settings.set("favorite_dirs", ["/ssd/SERIES"])
 press(bot.build_call("newSerMenu", 0))

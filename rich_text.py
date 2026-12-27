@@ -22,7 +22,7 @@ import re
 # The looks of every table, in one place
 TABLE_STYLE = "striped compact"
 
-_BLOCK = re.compile(r"<(h[1-6]|ul|ol|table|blockquote|details|pre|footer)\b[^>]*>(.*?)</\1>|<hr/>", re.DOTALL)
+_BLOCK = re.compile(r"<(h[1-6]|ul|ol|table|blockquote|details|pre|footer|tg-button-row)\b[^>]*>(.*?)</\1>|<hr/>", re.DOTALL)
 _DETAILS = re.compile(r"<details( open)?>\s*<summary>(.*?)</summary>(.*)</details>", re.DOTALL)
 _ITEM = re.compile(r"<li>(.*?)</li>", re.DOTALL)
 _ROW = re.compile(r"<tr>(.*?)</tr>", re.DOTALL)
@@ -31,6 +31,7 @@ _COPYABLE = re.compile(r"<code>([^<]*)</code> <copy/>")
 _COPY_MAX = 256  # What Telegram lets a button copy
 _BUTTON_DATA = re.compile(r'<tg-button\b[^>]*\bdata="([^"]*)"')
 _BUTTON_TAG = re.compile(r"</?tg-button\b[^>]*>")
+_BUTTON_ROW = re.compile(r"<tg-button-row>.*?</tg-button-row>\n?", re.DOTALL)
 # The line breaks between the tags of a list or a table, which are not text
 _LAYOUT_BREAK = re.compile(r"\s*\n\s*(?=</?(?:ul|ol|li|table|tr|td|th)\b)|(?<=<ul>)\n|(?<=<ol>)\n|(?<=<table>)\n|(?<=<tr>)\n")
 
@@ -79,6 +80,13 @@ def button(text, data):
 	and breaks in lines like the rest. The same button has to be in the keyboard
 	of the message, for a plain one: see button_data"""
 	return f'<tg-button type="callback_data" style="link" data="{html.escape(data)}">{html.escape(text)}</tg-button>'
+
+
+def button_row(text, data, style=None):
+	"""A button of its own between two blocks of the text, as over a table. A
+	plain message only has the one of its keyboard, which has to be there too"""
+	style = f' style="{style}"' if style else ""
+	return f'<tg-button-row><tg-button type="callback_data"{style} data="{html.escape(data)}">{html.escape(text)}</tg-button></tg-button-row>'
 
 
 def button_data(text):
@@ -152,7 +160,7 @@ def _breaks(text):
 
 def _rich_block(match):
 	block, tag = match.group(0), match.group(1)
-	if tag in (None, "pre"):
+	if tag in (None, "pre", "tg-button-row"):
 		return block
 	if tag == "details":
 		is_open, summary, body = _DETAILS.fullmatch(block).groups()
@@ -167,7 +175,7 @@ def _rich_block(match):
 
 
 def to_plain(text):
-	text = _BUTTON_TAG.sub("", text.replace(" <copy/>", ""))
+	text = _BUTTON_TAG.sub("", _BUTTON_ROW.sub("", text.replace(" <copy/>", "")))
 	plain = ""
 	for between, block in _split(text):
 		if plain and between and not plain.endswith("\n") and not between.startswith("\n"):
