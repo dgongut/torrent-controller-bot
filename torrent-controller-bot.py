@@ -6222,10 +6222,11 @@ def check_pending_replace(new_id, entry, listed):
 	until, key = _pending_recheck.get(new_id, (0, None))
 	if time.time() < until and key == pending_wait_key(entry):
 		return
-	rows = []
+	new = listed[new_id]
+	rows = where_rows(new.download_dir, new.total_size)  # The same the completion notice tells of the one that stays
 	told = run_pending_replace(new_id, entry, rows)
 	if told:
-		notify(with_table(get_text("REPLACE_DUE", html.escape(listed[new_id].name)), rows, told))
+		notify(with_table(get_text("REPLACE_DUE", html.escape(new.name)), rows, told))
 
 
 def check_pending_replaces(torrents):
@@ -6513,7 +6514,7 @@ def replace_picked(chat_id, message_id, ctx_id, index, thread_id=None):
 		edit_message(chat_id, message_id, schedule_and_tell(torrent, [old]), back_close_markup(back))
 		return
 	edit_message(chat_id, message_id, get_text("REPLACING"))
-	rows = []
+	rows = where_rows(torrent.download_dir, torrent.total_size)
 	done, text = replace_torrents(torrent, [old], replace_name(torrent, [old.name]), rows)
 	if done:
 		text = with_table(get_text("REPLACED_BY_HAND", html.escape(torrent.name)), rows, text)

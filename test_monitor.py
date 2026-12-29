@@ -2114,12 +2114,18 @@ def scheduled_text(names, when, stalled=False):
 	return f"{bot.get_text('REPLACE_SCHEDULED', bot.names_text(names), when)}\n{hint}"
 
 
+def replacing_text(key, name, told, renamed):
+	"""A replacement done, told under another title with the same table as the completion notice"""
+	name = bot.html.escape(name)
+	return completed_text(name, renamed=renamed).replace(bot.get_text("NOTIFY_COMPLETED", name), bot.get_text(key, name)) + f"\n{told}"
+
+
 def due_text(name, told, renamed=None):
-	return "\n".join([bot.get_text("REPLACE_DUE", bot.html.escape(name))] + ([renamed_table(renamed)] if renamed else []) + [told])
+	return replacing_text("REPLACE_DUE", name, told, renamed)
 
 
 def by_hand_text(name, told, renamed=None):
-	return "\n".join([bot.get_text("REPLACED_BY_HAND", bot.html.escape(name))] + ([renamed_table(renamed)] if renamed else []) + [told])
+	return replacing_text("REPLACED_BY_HAND", name, told, renamed)
 
 
 def kept_text(old):
